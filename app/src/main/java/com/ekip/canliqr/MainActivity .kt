@@ -55,7 +55,7 @@ object QrScheduler {
         if (day !in Calendar.MONDAY..Calendar.FRIDAY) return false
 
         val minutesOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-        return minutesOfDay in (7 * 60 + 55) until (20 * 60)
+        return minutesOfDay in (7 * 60 + 55)..(20 * 60 - 1)
     }
 
     fun scheduleNextBoundary(context: Context) {
@@ -776,8 +776,12 @@ class QrListenerService : Service() {
 
     private fun normalizeLink(text: String): String? {
         val trimmed = text.trim()
-        if (Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) return trimmed
-        if (Regex("^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(/.*)?$").matches(trimmed)) return "https://$trimmed"
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        if (trimmed.contains(".") && !trimmed.contains(" ")) {
+            return "https://$trimmed"
+        }
         return null
     }
 
