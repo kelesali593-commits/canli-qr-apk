@@ -2,6 +2,7 @@ package com.ekip.canliqr
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.Notification
@@ -14,6 +15,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -213,6 +215,7 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_AUTO_LOGIN_URL = "extra_auto_login_url"
         const val EXTRA_USER = "extra_user"
         const val EXTRA_PASS = "extra_pass"
+        private const val FILE_CHOOSER_REQ = 1001
     }
 
     private val WEB_APP_URL = "https://enchanting-cassata-09e9b3.netlify.app"
@@ -221,6 +224,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loginContainer: FrameLayout
     private lateinit var loginWebView: WebView
     private lateinit var closeBtn: DraggableCloseButton
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private var pendingUser = ""
     private var pendingPass = ""
@@ -243,11 +248,41 @@ class MainActivity : AppCompatActivity() {
         mainWebView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.allowFileAccess = true
+            settings.allowContentAccess = true
             settings.mediaPlaybackRequiresUserGesture = false
             webViewClient = WebViewClient()
             webChromeClient = object : WebChromeClient() {
+                override fun getDefaultVideoPoster(): Bitmap {
+                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                }
+
                 override fun onPermissionRequest(request: PermissionRequest) {
                     runOnUiThread { request.grant(request.resources) }
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    this@MainActivity.filePathCallback?.onReceiveValue(null)
+                    this@MainActivity.filePathCallback = filePathCallback
+
+                    val pickIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "image/*"
+                    }
+                    val chooser = Intent.createChooser(pickIntent, "QR Fotoğrafı Seç")
+                    return try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(chooser, FILE_CHOOSER_REQ)
+                        true
+                    } catch (_: Exception) {
+                        this@MainActivity.filePathCallback?.onReceiveValue(null)
+                        this@MainActivity.filePathCallback = null
+                        false
+                    }
                 }
             }
             addJavascriptInterface(AndroidBridge(), "AndroidBridge")
@@ -435,6 +470,29 @@ class MainActivity : AppCompatActivity() {
         handleIncomingAutoLoginIntent(intent)
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == FILE_CHOOSER_REQ) {
+            val results: Array<Uri>? = if (resultCode == Activity.RESULT_OK && data != null) {
+                val clip = data.clipData
+                val dataStr = data.dataString
+                when {
+                    clip != null && clip.itemCount > 0 -> Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                    dataStr != null -> arrayOf(Uri.parse(dataStr))
+                    data.data != null -> arrayOf(data.data!!)
+                    else -> null
+                }
+            } else {
+                null
+            }
+            filePathCallback?.onReceiveValue(results)
+            filePathCallback = null
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -620,6 +678,7 @@ class MainActivity : AppCompatActivity() {
         if (loginContainer.visibility == View.VISIBLE) {
             closeLoginOverlay()
         } else {
+            @Suppress("DEPRECATION")
             super.onBackPressed()
         }
     }
@@ -944,7 +1003,7 @@ class QrListenerService : Service() {
             .setContentText(targetUrl)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(fullScreenPendingIntent)
             .setFullScreenIntent(fullScreenPendingIntent, true)
