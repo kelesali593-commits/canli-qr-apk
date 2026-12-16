@@ -17,27 +17,42 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.*
+import android.hardware.camera2.params.MeteringRectangle
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.util.Base64
+import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.webkit.*
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.AppCompatTextView
 import androidx.core.app.ActivityCompat
@@ -45,13 +60,20 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Calendar
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 object NativeAlertPlayer {
@@ -209,6 +231,684 @@ class ScheduleReceiver : BroadcastReceiver() {
     }
 }
 
+class NativeCamera2Overlay(
+    private val activity: Activity,
+    private val onFrameBase64: (String) -> Unit,
+    private val onGalleryRequested: () -> Unit,
+    private val onClosed: () -> Unit
+) {
+    val rootView: FrameLayout = FrameLayout(activity).apply {
+        visibility = View.GONE
+        setBackgroundColor(Color.BLACK)
+        isClickable = true
+        isFocusable = true
+    }
+
+    private val textureView = TextureView(activity)
+    private val focusBox = View(activity)
+    private val zoomBadge: TextView
+    private val torchBtn: TextView
+    private val zoomPills = mutableListOf<Pair<Float, TextView>>()
+
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var previewBuilder: CaptureRequest.Builder? = null
+    private var cameraThread: HandlerThread? = null
+    private var cameraHandler: Handler? = null
+    private val cameraOpenCloseLock = Semaphore(1)
+
+    private var selectedCameraId: String? = null
+    private var sensorRect: Rect? = null
+    private var previewSize: Size = Size(1920, 1080)
+    private var maxZoom: Float = 6.0f
+    private var currentZoom: Float = 1.0f
+    private var torchOn: Boolean = false
+    private var hasFlash: Boolean = false
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var frameGrabActive = false
+    private var frameCounter = 0
+
+    private val scaleDetector: ScaleGestureDetector
+
+    init {
+        val density = activity.resources.displayMetrics.density
+
+        rootView.addView(
+            textureView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // Dimmed viewfinder border
+        val reticleSize = (255 * density).toInt()
+        val reticle = View(activity).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = 22 * density
+                setStroke((2.5f * density).toInt(), Color.parseColor("#10B981"))
+            }
+        }
+        rootView.addView(
+            reticle,
+            FrameLayout.LayoutParams(reticleSize, reticleSize, Gravity.CENTER)
+        )
+
+        // Tap-to-focus indicator box
+        val focusSize = (72 * density).toInt()
+        focusBox.apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = 14 * density
+                setStroke((2 * density).toInt(), Color.parseColor("#34D399"))
+            }
+        }
+        rootView.addView(focusBox, FrameLayout.LayoutParams(focusSize, focusSize))
+
+        // Top HUD bar
+        val topBar = FrameLayout(activity).apply {
+            setPadding(
+                (16 * density).toInt(),
+                (18 * density).toInt(),
+                (16 * density).toInt(),
+                (14 * density).toInt()
+            )
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#CC000000"), Color.TRANSPARENT)
+            )
+        }
+
+        val closeBtn = TextView(activity).apply {
+            text = "✕ Kapat"
+            setTextColor(Color.WHITE)
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(
+                (14 * density).toInt(),
+                (9 * density).toInt(),
+                (14 * density).toInt(),
+                (9 * density).toInt()
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#D918181D"))
+                cornerRadius = 10 * density
+                setStroke((1 * density).toInt(), Color.parseColor("#2EFFFFFF"))
+            }
+            setOnClickListener { close() }
+        }
+        topBar.addView(
+            closeBtn,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.START or Gravity.CENTER_VERTICAL
+            )
+        )
+
+        torchBtn = TextView(activity).apply {
+            text = "Flaş"
+            setTextColor(Color.parseColor("#E4E4E7"))
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(
+                (14 * density).toInt(),
+                (9 * density).toInt(),
+                (14 * density).toInt(),
+                (9 * density).toInt()
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#D918181D"))
+                cornerRadius = 10 * density
+                setStroke((1 * density).toInt(), Color.parseColor("#2EFFFFFF"))
+            }
+            setOnClickListener { toggleTorch() }
+        }
+        topBar.addView(
+            torchBtn,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+
+        zoomBadge = TextView(activity).apply {
+            text = "HD • 1.0x"
+            setTextColor(Color.parseColor("#10B981"))
+            textSize = 12.5f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(
+                (11 * density).toInt(),
+                (8 * density).toInt(),
+                (11 * density).toInt(),
+                (8 * density).toInt()
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#D909090B"))
+                cornerRadius = 8 * density
+                setStroke((1 * density).toInt(), Color.parseColor("#5510B981"))
+            }
+        }
+        topBar.addView(
+            zoomBadge,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.CENTER_VERTICAL
+            )
+        )
+
+        rootView.addView(
+            topBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        )
+
+        // Bottom HUD bar
+        val bottomBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                (16 * density).toInt(),
+                (18 * density).toInt(),
+                (16 * density).toInt(),
+                (26 * density).toInt()
+            )
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(Color.parseColor("#E6000000"), Color.TRANSPARENT)
+            )
+        }
+
+        val pillsRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        listOf(1.0f, 2.0f, 3.0f, 5.0f).forEach { z ->
+            val pill = TextView(activity).apply {
+                text = "${z.toInt()}x"
+                textSize = 12.5f
+                typeface = Typeface.MONOSPACE
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(
+                    (15 * density).toInt(),
+                    (7 * density).toInt(),
+                    (15 * density).toInt(),
+                    (7 * density).toInt()
+                )
+                setOnClickListener { setZoom(z) }
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins((5 * density).toInt(), 0, (5 * density).toInt(), 0)
+            }
+            pillsRow.addView(pill, lp)
+            zoomPills.add(z to pill)
+        }
+        bottomBar.addView(pillsRow)
+
+        val bottomActions = FrameLayout(activity).apply {
+            setPadding(0, (14 * density).toInt(), 0, 0)
+        }
+
+        val galleryBtn = TextView(activity).apply {
+            text = "Galeri"
+            setTextColor(Color.parseColor("#F4F4F5"))
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(
+                (14 * density).toInt(),
+                (10 * density).toInt(),
+                (14 * density).toInt(),
+                (10 * density).toInt()
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E618181D"))
+                cornerRadius = 10 * density
+                setStroke((1 * density).toInt(), Color.parseColor("#2EFFFFFF"))
+            }
+            setOnClickListener {
+                close()
+                onGalleryRequested()
+            }
+        }
+        bottomActions.addView(
+            galleryBtn,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.START or Gravity.CENTER_VERTICAL
+            )
+        )
+
+        val hintText = TextView(activity).apply {
+            text = "Netlemek için dokun • 2 parmak zoom"
+            setTextColor(Color.parseColor("#A1A1AA"))
+            textSize = 12f
+        }
+        bottomActions.addView(
+            hintText,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.CENTER_VERTICAL
+            )
+        )
+
+        bottomBar.addView(bottomActions)
+        rootView.addView(
+            bottomBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        )
+
+        scaleDetector = ScaleGestureDetector(
+            activity,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    setZoom(currentZoom * detector.scaleFactor)
+                    return true
+                }
+            }
+        )
+
+        var downX = 0f
+        var downY = 0f
+        var multiTouch = false
+        textureView.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            if (event.pointerCount > 1) multiTouch = true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    multiTouch = false
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!multiTouch && hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) < 25.0) {
+                        triggerTapToFocus(event.x, event.y)
+                    }
+                }
+            }
+            true
+        }
+
+        updateZoomUI()
+    }
+
+    fun isOpen(): Boolean = rootView.visibility == View.VISIBLE
+
+    fun open() {
+        if (isOpen()) return
+        rootView.visibility = View.VISIBLE
+        currentZoom = 1.0f
+        torchOn = false
+        updateZoomUI()
+        updateTorchUI()
+        startBackgroundThread()
+
+        if (textureView.isAvailable) {
+            openCameraInternal(textureView.width, textureView.height)
+        } else {
+            textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    openCameraInternal(width, height)
+                }
+                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                    configureTransform(width, height)
+                }
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+            }
+        }
+    }
+
+    fun close() {
+        frameGrabActive = false
+        uiHandler.removeCallbacks(frameGrabRunnable)
+        closeCameraInternal()
+        stopBackgroundThread()
+        if (rootView.visibility == View.VISIBLE) {
+            rootView.visibility = View.GONE
+            onClosed()
+        }
+    }
+
+    private fun startBackgroundThread() {
+        if (cameraThread != null) return
+        cameraThread = HandlerThread("CanliQRCamera2").apply { start() }
+        cameraHandler = Handler(cameraThread!!.looper)
+    }
+
+    private fun stopBackgroundThread() {
+        try {
+            cameraThread?.quitSafely()
+            cameraThread?.join(500)
+        } catch (_: Exception) {}
+        cameraThread = null
+        cameraHandler = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCameraInternal(viewWidth: Int, viewHeight: Int) {
+        val manager = activity.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        try {
+            var bestId: String? = null
+            var bestArea = 0L
+
+            for (id in manager.cameraIdList) {
+                val chars = manager.getCameraCharacteristics(id)
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                    val area = if (active != null) active.width().toLong() * active.height().toLong() else 1L
+                    if (bestId == null || area > bestArea) {
+                        bestArea = area
+                        bestId = id
+                    }
+                }
+            }
+            if (bestId == null && manager.cameraIdList.isNotEmpty()) {
+                bestId = manager.cameraIdList[0]
+            }
+            selectedCameraId = bestId ?: return
+
+            val chars = manager.getCameraCharacteristics(bestId)
+            sensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            torchBtn.visibility = if (hasFlash) View.VISIBLE else View.GONE
+
+            val hwMaxZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
+            maxZoom = hwMaxZoom.coerceIn(2.0f, 10.0f)
+
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: arrayOf(Size(1920, 1080))
+            previewSize = chooseOptimalSize(sizes)
+
+            configureTransform(viewWidth, viewHeight)
+
+            if (!cameraOpenCloseLock.tryAcquire(2500, TimeUnit.MILLISECONDS)) return
+
+            manager.openCamera(
+                bestId,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        cameraOpenCloseLock.release()
+                        cameraDevice = camera
+                        createPreviewSession()
+                    }
+
+                    override fun onDisconnected(camera: CameraDevice) {
+                        cameraOpenCloseLock.release()
+                        camera.close()
+                        cameraDevice = null
+                    }
+
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        cameraOpenCloseLock.release()
+                        camera.close()
+                        cameraDevice = null
+                    }
+                },
+                cameraHandler
+            )
+        } catch (_: Exception) {
+            cameraOpenCloseLock.release()
+        }
+    }
+
+    private fun chooseOptimalSize(choices: Array<Size>): Size {
+        // Pick crisp Full HD (1920x1080 or 1440x1080) without exceeding 1920px width for 60fps smoothness
+        val hdCandidates = choices.filter { it.width in 1280..1920 && it.height in 720..1440 }
+        if (hdCandidates.isNotEmpty()) {
+            return hdCandidates.maxByOrNull { it.width * it.height } ?: hdCandidates[0]
+        }
+        return choices.minByOrNull { abs(it.width - 1920) + abs(it.height - 1080) } ?: Size(1280, 720)
+    }
+
+    private fun configureTransform(viewWidth: Int, viewHeight: Int) {
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        val matrix = Matrix()
+        val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
+        // Camera sensor in portrait has width=previewSize.height, height=previewSize.width
+        val camW = previewSize.height.toFloat()
+        val camH = previewSize.width.toFloat()
+        val camAspect = camW / camH
+
+        var scaleX = 1f
+        var scaleY = 1f
+        if (camAspect > viewAspect) {
+            scaleX = camAspect / viewAspect
+        } else {
+            scaleY = viewAspect / camAspect
+        }
+        matrix.setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
+        textureView.setTransform(matrix)
+    }
+
+    private fun createPreviewSession() {
+        val device = cameraDevice ?: return
+        val st = textureView.surfaceTexture ?: return
+        st.setDefaultBufferSize(previewSize.width, previewSize.height)
+        val surface = Surface(st)
+
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            builder.addTarget(surface)
+            applyHighQualityControls(builder)
+            previewBuilder = builder
+
+            @Suppress("DEPRECATION")
+            device.createCaptureSession(
+                listOf(surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (cameraDevice == null) return
+                        captureSession = session
+                        updateRepeatingRequest()
+                        uiHandler.post {
+                            frameGrabActive = true
+                            frameCounter = 0
+                            uiHandler.postDelayed(frameGrabRunnable, 220)
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {}
+                },
+                cameraHandler
+            )
+        } catch (_: Exception) {}
+    }
+
+    private fun applyHighQualityControls(builder: CaptureRequest.Builder) {
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+        builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+        builder.set(
+            CaptureRequest.FLASH_MODE,
+            if (torchOn && hasFlash) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
+        )
+
+        val rect = sensorRect
+        if (rect != null && currentZoom > 1.0f) {
+            val cropW = (rect.width() / currentZoom).roundToInt()
+            val cropH = (rect.height() / currentZoom).roundToInt()
+            val left = (rect.width() - cropW) / 2
+            val top = (rect.height() - cropH) / 2
+            builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
+        } else if (rect != null) {
+            builder.set(CaptureRequest.SCALER_CROP_REGION, rect)
+        }
+    }
+
+    private fun updateRepeatingRequest() {
+        val session = captureSession ?: return
+        val builder = previewBuilder ?: return
+        try {
+            applyHighQualityControls(builder)
+            session.setRepeatingRequest(builder.build(), null, cameraHandler)
+        } catch (_: Exception) {}
+    }
+
+    private fun setZoom(z: Float) {
+        currentZoom = z.coerceIn(1.0f, maxZoom)
+        updateZoomUI()
+        updateRepeatingRequest()
+    }
+
+    private fun updateZoomUI() {
+        val rounded = (currentZoom * 10f).roundToInt() / 10f
+        zoomBadge.text = "${previewSize.height}p • ${rounded}x"
+        val density = activity.resources.displayMetrics.density
+        for ((zVal, pill) in zoomPills) {
+            val active = abs(zVal - currentZoom) < 0.35f
+            pill.setTextColor(if (active) Color.parseColor("#052E16") else Color.parseColor("#D4D4D8"))
+            pill.background = GradientDrawable().apply {
+                setColor(if (active) Color.parseColor("#10B981") else Color.parseColor("#E018181D"))
+                cornerRadius = 20 * density
+                if (!active) setStroke((1 * density).toInt(), Color.parseColor("#28FFFFFF"))
+            }
+        }
+    }
+
+    private fun toggleTorch() {
+        if (!hasFlash) return
+        torchOn = !torchOn
+        updateTorchUI()
+        updateRepeatingRequest()
+    }
+
+    private fun updateTorchUI() {
+        val density = activity.resources.displayMetrics.density
+        torchBtn.text = if (torchOn) "Flaş Açık" else "Flaş"
+        torchBtn.setTextColor(if (torchOn) Color.parseColor("#052E16") else Color.parseColor("#E4E4E7"))
+        torchBtn.background = GradientDrawable().apply {
+            setColor(if (torchOn) Color.parseColor("#10B981") else Color.parseColor("#D918181D"))
+            cornerRadius = 10 * density
+            if (!torchOn) setStroke((1 * density).toInt(), Color.parseColor("#2EFFFFFF"))
+        }
+    }
+
+    private fun triggerTapToFocus(touchX: Float, touchY: Float) {
+        val half = focusBox.width / 2f
+        focusBox.x = (touchX - half).coerceIn(0f, max(0f, (rootView.width - focusBox.width).toFloat()))
+        focusBox.y = (touchY - half).coerceIn(0f, max(0f, (rootView.height - focusBox.height).toFloat()))
+        focusBox.visibility = View.VISIBLE
+        uiHandler.removeCallbacks(hideFocusRunnable)
+        uiHandler.postDelayed(hideFocusRunnable, 950)
+
+        val session = captureSession ?: return
+        val builder = previewBuilder ?: return
+        val rect = sensorRect ?: return
+        val vw = textureView.width.coerceAtLeast(1)
+        val vh = textureView.height.coerceAtLeast(1)
+
+        try {
+            val activeCrop = builder.get(CaptureRequest.SCALER_CROP_REGION) ?: rect
+            // Portrait sensor orientation (90 deg): screen Y -> sensor X, screen (1 - X) -> sensor Y
+            val normX = (touchY / vh.toFloat()).coerceIn(0.05f, 0.95f)
+            val normY = (1f - (touchX / vw.toFloat())).coerceIn(0.05f, 0.95f)
+
+            val cx = activeCrop.left + (normX * activeCrop.width()).toInt()
+            val cy = activeCrop.top + (normY * activeCrop.height()).toInt()
+            val boxW = (activeCrop.width() * 0.14f).toInt().coerceAtLeast(80)
+            val boxH = (activeCrop.height() * 0.14f).toInt().coerceAtLeast(80)
+
+            val mRect = Rect(
+                (cx - boxW).coerceIn(rect.left, rect.right - 1),
+                (cy - boxH).coerceIn(rect.top, rect.bottom - 1),
+                (cx + boxW).coerceIn(rect.left + 1, rect.right),
+                (cy + boxH).coerceIn(rect.top + 1, rect.bottom)
+            )
+            val metering = arrayOf(MeteringRectangle(mRect, MeteringRectangle.METERING_WEIGHT_MAX - 1))
+
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            session.capture(builder.build(), null, cameraHandler)
+
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            session.setRepeatingRequest(builder.build(), null, cameraHandler)
+
+            cameraHandler?.postDelayed({
+                if (captureSession != null && previewBuilder != null) {
+                    previewBuilder?.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    updateRepeatingRequest()
+                }
+            }, 1400)
+        } catch (_: Exception) {}
+    }
+
+    private val hideFocusRunnable = Runnable {
+        focusBox.visibility = View.GONE
+    }
+
+    private val frameGrabRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (!frameGrabActive || !isOpen()) return
+            try {
+                if (textureView.isAvailable) {
+                    frameCounter++
+                    val fullBmp = textureView.getBitmap(720, 960)
+                    if (fullBmp != null) {
+                        val sendBmp = if (frameCounter % 2 == 0) {
+                            // Alternate pass: crop center 55% viewfinder at full pixel density for distant boards
+                            val cw = (fullBmp.width * 0.56f).toInt()
+                            val ch = (fullBmp.height * 0.56f).toInt()
+                            val sx = (fullBmp.width - cw) / 2
+                            val sy = (fullBmp.height - ch) / 2
+                            Bitmap.createBitmap(fullBmp, sx, sy, cw, ch)
+                        } else {
+                            fullBmp
+                        }
+                        val out = ByteArrayOutputStream()
+                        sendBmp.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                        if (sendBmp !== fullBmp) sendBmp.recycle()
+                        fullBmp.recycle()
+
+                        val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                        onFrameBase64(b64)
+                    }
+                }
+            } catch (_: Exception) {}
+            if (frameGrabActive) {
+                uiHandler.postDelayed(this, 170)
+            }
+        }
+    }
+
+    private fun closeCameraInternal() {
+        try {
+            cameraOpenCloseLock.acquire()
+            captureSession?.close()
+            captureSession = null
+            cameraDevice?.close()
+            cameraDevice = null
+        } catch (_: Exception) {
+        } finally {
+            cameraOpenCloseLock.release()
+        }
+    }
+}
+
 class MainActivity : AppCompatActivity() {
 
     companion object {
@@ -216,6 +916,7 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_USER = "extra_user"
         const val EXTRA_PASS = "extra_pass"
         private const val FILE_CHOOSER_REQ = 1001
+        private const val CAMERA_PERM_REQ = 1002
     }
 
     private val WEB_APP_URL = "https://enchanting-cassata-09e9b3.netlify.app"
@@ -224,8 +925,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loginContainer: FrameLayout
     private lateinit var loginWebView: WebView
     private lateinit var closeBtn: DraggableCloseButton
+    private lateinit var nativeCameraOverlay: NativeCamera2Overlay
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var openCameraAfterPerm = false
 
     private var pendingUser = ""
     private var pendingPass = ""
@@ -287,6 +990,17 @@ class MainActivity : AppCompatActivity() {
             }
             addJavascriptInterface(AndroidBridge(), "AndroidBridge")
         }
+
+        nativeCameraOverlay = NativeCamera2Overlay(
+            activity = this,
+            onFrameBase64 = { b64 ->
+                mainWebView.evaluateJavascript("if(window.onNativeCameraFrame){window.onNativeCameraFrame('$b64');}", null)
+            },
+            onGalleryRequested = {
+                mainWebView.evaluateJavascript("if(window.triggerGalleryFromNative){window.triggerGalleryFromNative();}", null)
+            },
+            onClosed = {}
+        )
 
         loginContainer = FrameLayout(this).apply {
             visibility = View.GONE
@@ -463,11 +1177,29 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(mainWebView)
+        root.addView(nativeCameraOverlay.rootView)
         root.addView(loginContainer)
         setContentView(root)
 
         mainWebView.loadUrl(WEB_APP_URL)
         handleIncomingAutoLoginIntent(intent)
+    }
+
+    override fun onPause() {
+        if (nativeCameraOverlay.isOpen()) {
+            nativeCameraOverlay.close()
+        }
+        super.onPause()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == CAMERA_PERM_REQ && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (openCameraAfterPerm) {
+                openCameraAfterPerm = false
+                nativeCameraOverlay.open()
+            }
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -605,6 +1337,25 @@ class MainActivity : AppCompatActivity() {
 
     inner class AndroidBridge {
         @JavascriptInterface
+        fun openNativeCamera() {
+            runOnUiThread {
+                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    nativeCameraOverlay.open()
+                } else {
+                    openCameraAfterPerm = true
+                    ActivityCompat.requestPermissions(this@MainActivity, arrayOf(Manifest.permission.CAMERA), CAMERA_PERM_REQ)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun closeNativeCamera() {
+            runOnUiThread {
+                nativeCameraOverlay.close()
+            }
+        }
+
+        @JavascriptInterface
         fun autoLogin(url: String, userId: String, password: String) {
             runOnUiThread {
                 triggerAutoLogin(url, userId, password)
@@ -675,11 +1426,13 @@ class MainActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (loginContainer.visibility == View.VISIBLE) {
-            closeLoginOverlay()
-        } else {
-            @Suppress("DEPRECATION")
-            super.onBackPressed()
+        when {
+            nativeCameraOverlay.isOpen() -> nativeCameraOverlay.close()
+            loginContainer.visibility == View.VISIBLE -> closeLoginOverlay()
+            else -> {
+                @Suppress("DEPRECATION")
+                super.onBackPressed()
+            }
         }
     }
 
