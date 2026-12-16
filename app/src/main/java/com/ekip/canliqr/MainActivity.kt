@@ -17,11 +17,17 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -41,13 +47,91 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Calendar
+import kotlin.math.PI
+import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.sin
+
+object NativeAlertPlayer {
+    fun playChimeAndVibrate(context: Context, volumePct: Int, vibeEnabled: Boolean) {
+        if (vibeEnabled) {
+            try {
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                    vm.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0L, 180L, 80L, 220L), -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(longArrayOf(0L, 180L, 80L, 220L), -1)
+                }
+            } catch (_: Exception) {}
+        }
+
+        if (volumePct <= 0) return
+
+        Thread {
+            try {
+                val sampleRate = 24000
+                val totalMs = 520
+                val numSamples = (sampleRate * totalMs) / 1000
+                val pcm = ShortArray(numSamples)
+                val ampScale = (volumePct.coerceIn(1, 100) / 100.0) * 32000.0
+
+                for (i in 0 until numSamples) {
+                    val tSec = i.toDouble() / sampleRate.toDouble()
+                    val isSecondNote = tSec >= 0.16
+                    val noteTime = if (isSecondNote) tSec - 0.16 else tSec
+                    val freq = if (isSecondNote) 987.77 else 659.25
+
+                    val attack = (noteTime / 0.012).coerceIn(0.0, 1.0)
+                    val decay = exp(-noteTime * 7.5)
+                    val env = attack * decay
+
+                    val fundamental = sin(2.0 * PI * freq * noteTime)
+                    val harmonic = 0.35 * sin(2.0 * PI * (freq * 2.0) * noteTime)
+                    val sampleVal = ((fundamental + harmonic) / 1.35) * env * ampScale
+                    pcm[i] = sampleVal.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+
+                val format = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(pcm.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                Thread.sleep(totalMs.toLong() + 80L)
+                track.stop()
+                track.release()
+            } catch (_: Exception) {}
+        }.start()
+    }
+}
 
 object QrScheduler {
     const val ACTION_ALARM_TRIGGER = "com.ekip.canliqr.ALARM_TRIGGER"
 
     fun isWithinActiveWindow(context: Context): Boolean {
         val prefs = context.getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("isApproved", false)) return false
         if (prefs.getBoolean("mode247", false)) return true
 
         val cal = Calendar.getInstance()
@@ -60,7 +144,7 @@ object QrScheduler {
 
     fun scheduleNextBoundary(context: Context) {
         val prefs = context.getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("mode247", false)) return
+        if (!prefs.getBoolean("isApproved", false) || prefs.getBoolean("mode247", false)) return
 
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val intent = Intent(context, ScheduleReceiver::class.java).apply {
@@ -303,9 +387,9 @@ class MainActivity : AppCompatActivity() {
                 (11 * density).toInt()
             )
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1E293B"))
+                setColor(Color.parseColor("#18181D"))
                 cornerRadius = 24 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#475569"))
+                setStroke((1 * density).toInt(), Color.parseColor("#10B981"))
             }
             elevation = 8 * density
             setOnClickListener {
@@ -470,7 +554,36 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun syncConfig(room: String, userId: String, password: String, autoOpen: Boolean, deviceId: String, mode247: Boolean) {
+        fun getDeviceInfo(): String {
+            val brand = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+            val model = Build.MODEL
+            return if (model.startsWith(brand, ignoreCase = true)) model else "$brand $model"
+        }
+
+        @JavascriptInterface
+        fun setAudioConfig(volumePct: Int, vibeEnabled: Boolean) {
+            val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
+            prefs.edit()
+                .putInt("audioVol", volumePct.coerceIn(0, 100))
+                .putBoolean("vibeEnabled", vibeEnabled)
+                .apply()
+        }
+
+        @JavascriptInterface
+        fun playAlertTone(volumePct: Int, vibeEnabled: Boolean) {
+            NativeAlertPlayer.playChimeAndVibrate(this@MainActivity, volumePct, vibeEnabled)
+        }
+
+        @JavascriptInterface
+        fun syncConfig(
+            room: String,
+            userId: String,
+            password: String,
+            autoOpen: Boolean,
+            deviceId: String,
+            mode247: Boolean,
+            isApproved: Boolean
+        ) {
             val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
             val oldRoom = prefs.getString("room", "")
             prefs.edit()
@@ -480,6 +593,7 @@ class MainActivity : AppCompatActivity() {
                 .putBoolean("autoOpen", autoOpen)
                 .putString("deviceId", deviceId)
                 .putBoolean("mode247", mode247)
+                .putBoolean("isApproved", isApproved)
                 .apply()
 
             QrScheduler.evaluateServiceState(this@MainActivity)
@@ -634,9 +748,8 @@ class QrListenerService : Service() {
 
     private fun buildGuardNotification(): Notification {
         val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-        val room = prefs.getString("room", "ekip-canli-qr-50") ?: "ekip-canli-qr-50"
         val mode247 = prefs.getBoolean("mode247", false)
-        val scheduleLabel = if (mode247) "7/24 Test Modu" else "Hafta İçi 08:00–20:00"
+        val scheduleLabel = if (mode247) "7/24 Aktif" else "Hafta İçi 08:00–20:00"
 
         val openIntent = PendingIntent.getActivity(
             this,
@@ -646,9 +759,9 @@ class QrListenerService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_GUARD)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Canlı QR Nöbette 🟢 ($scheduleLabel)")
-            .setContentText("Oda: $room — QR gelince telefon uyanıp otomatik girer")
+            .setSmallIcon(R.drawable.app_icon)
+            .setContentTitle("Canlı QR Nöbette ($scheduleLabel)")
+            .setContentText("QR paylaşıldığında ekran uyanıp otomatik giriş yapılır")
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -664,7 +777,7 @@ class QrListenerService : Service() {
                 "Arka Plan QR Dinleyici",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Ekran kapalıyken ekip odasını dinler"
+                description = "Ekran kapalıyken ekip kanalını dinler"
             }
             val alertChannel = NotificationChannel(
                 CHANNEL_ALERT,
@@ -693,9 +806,9 @@ class QrListenerService : Service() {
                 var conn: HttpURLConnection? = null
                 try {
                     val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-                    val room = (prefs.getString("room", "ekip-canli-qr-50") ?: "ekip-canli-qr-50")
+                    val room = (prefs.getString("room", "ekip-qr-9x82kLp74vQ_2026") ?: "ekip-qr-9x82kLp74vQ_2026")
                         .replace(Regex("[^a-zA-Z0-9_-]"), "")
-                        .ifEmpty { "ekip-canli-qr-50" }
+                        .ifEmpty { "ekip-qr-9x82kLp74vQ_2026" }
 
                     val url = URL("https://ntfy.sh/$room/json?since=35s")
                     conn = (url.openConnection() as HttpURLConnection).apply {
@@ -754,6 +867,8 @@ class QrListenerService : Service() {
             }
 
             val payload = JSONObject(wrapper.optString("message", "{}"))
+            if (payload.optString("type") == "qr_checkin") return
+
             val rawUrl = payload.optString("url", "").trim()
             val sender = payload.optString("sender", "Ekip Üyesi")
             val senderDevId = payload.optString("deviceId", "")
@@ -761,6 +876,8 @@ class QrListenerService : Service() {
             if (rawUrl.isEmpty()) return
 
             val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
+            if (!prefs.getBoolean("isApproved", false)) return
+
             val myDevId = prefs.getString("deviceId", "") ?: ""
             val autoOpen = prefs.getBoolean("autoOpen", true)
             val userId = prefs.getString("userId", "") ?: ""
@@ -787,6 +904,11 @@ class QrListenerService : Service() {
 
     @SuppressLint("FullScreenIntentPolicy")
     private fun wakeAndLaunchAutoLogin(targetUrl: String, sender: String, userId: String, password: String) {
+        val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
+        val audioVol = prefs.getInt("audioVol", 50)
+        val vibeEnabled = prefs.getBoolean("vibeEnabled", true)
+        NativeAlertPlayer.playChimeAndVibrate(this, audioVol, vibeEnabled)
+
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             @Suppress("DEPRECATION")
@@ -817,8 +939,8 @@ class QrListenerService : Service() {
         )
 
         val alertNotif = NotificationCompat.Builder(this, CHANNEL_ALERT)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("⚡ $sender QR Okuttu — Giriş Yapılıyor")
+            .setSmallIcon(R.drawable.app_icon)
+            .setContentTitle("$sender QR Okuttu — Giriş Yapılıyor")
             .setContentText(targetUrl)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
