@@ -51,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var loginWebView: WebView
     private lateinit var loginProgressBar: ProgressBar
     private var currentLoginUrl: String = ""
+    private var lastLoginLoadMs: Long = 0L
     private var pendingLoginUser: String = ""
     private var pendingLoginPass: String = "" 
 
@@ -330,9 +331,11 @@ class MainActivity : Activity() {
 
     private fun openLoginOverlay(url: String, user: String, pass: String) {
         mainHandler.post {
-            if (loginOverlay.visibility == View.VISIBLE && currentLoginUrl == url) {
+            val now = System.currentTimeMillis()
+            if (loginOverlay.visibility == View.VISIBLE && currentLoginUrl == url && (now - lastLoginLoadMs) < 5000L) {
                 return@post
             }
+            lastLoginLoadMs = now
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 setShowWhenLocked(true)
                 setTurnScreenOn(true)
@@ -396,11 +399,28 @@ class MainActivity : Activity() {
                     setVal(passEl, p);
                     setTimeout(function() {
                       var form = passEl.form || userEl.form;
-                      var btn = (form && form.querySelector('button[type="submit"], input[type="submit"], button.btn-primary, button'))
-                             || document.querySelector('button[type="submit"], input[type="submit"], button.btn-primary, button[name="login"], #loginbtn, .login-btn');
-                      if (btn) btn.click();
-                      else if (form) form.submit();
-                    }, 300);
+                      var scope = form || document;
+                      var loginRegex = /(giri[şs]|oturum|login|sign\s*in|devam|onayla|kat[ıi]l|g[öo]nder)/i;
+                      var allBtns = Array.from(scope.querySelectorAll('button, input[type="submit"], input[type="button"], a[role="button"], a.btn, [role="button"]'))
+                        .filter(function(el) { return !el.disabled && el.offsetParent !== null; });
+                      var btn = allBtns.find(function(el) {
+                          var txt = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '').trim();
+                          return loginRegex.test(txt);
+                        })
+                        || scope.querySelector('button[type="submit"]:not([disabled]), input[type="submit"]:not([disabled])')
+                        || document.querySelector('button[type="submit"]:not([disabled]), input[type="submit"]:not([disabled]), #loginbtn, button[name="login"], .login-btn');
+                      if (btn) {
+                        btn.focus();
+                        btn.click();
+                      } else if (form && typeof form.requestSubmit === 'function') {
+                        form.requestSubmit();
+                      } else if (form) {
+                        form.submit();
+                      } else {
+                        passEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                        passEl.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                      }
+                    }, 450);
                     return;
                   }
                 } catch(e) {}
@@ -1090,7 +1110,9 @@ class QrListenerService : Service() {
             .build()
 
         val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(202, notif)
+        val notifId = 2000 + ((System.currentTimeMillis() / 1000L) % 10000L).toInt()
+        nm.cancelAll()
+        nm.notify(notifId, notif)
 
         if (autoOpen) {
             try { pi.send() } catch (_: Exception) {}
