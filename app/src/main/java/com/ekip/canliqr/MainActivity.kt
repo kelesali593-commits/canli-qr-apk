@@ -908,7 +908,7 @@ class QrListenerService : Service() {
                         readTimeout = 65_000
                     }
                     BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
-                        var line: String?
+                        var line: String? = null
                         while (running && reader.readLine().also { line = it } != null) {
                             line?.let { if (it.isNotBlank()) handleStreamLine(it) }
                         }
