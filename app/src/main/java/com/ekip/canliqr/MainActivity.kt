@@ -71,18 +71,24 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Kilit ekranı üstünde açılma ve ekran uyandırma
+        // Kilit ekranı üstünde açılma, ekran uyandırma ve kilit aşma
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
+            try {
+                val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                km.requestDismissKeyguard(this, null)
+            } catch (_: Exception) {}
         } else {
             @Suppress("DEPRECATION")
             window.addFlags(
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                     WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
                     WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
             )
         }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#09090b"))
@@ -324,6 +330,17 @@ class MainActivity : Activity() {
 
     private fun openLoginOverlay(url: String, user: String, pass: String) {
         mainHandler.post {
+            if (loginOverlay.visibility == View.VISIBLE && currentLoginUrl == url) {
+                return@post
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+                try {
+                    val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                    km.requestDismissKeyguard(this, null)
+                } catch (_: Exception) {}
+            }
             currentLoginUrl = url
             pendingLoginUser = user
             pendingLoginPass = pass
@@ -844,7 +861,7 @@ class QrListenerService : Service() {
     companion object {
         const val ACTION_RECONNECT = "com.ekip.canliqr.ACTION_RECONNECT"
         private const val CH_GUARD = "canliqr_guard_v8"
-        private const val CH_ALERT = "canliqr_alert_v8"
+        private const val CH_ALERT = "canliqr_alert_v9"
     }
 
     @Volatile
@@ -881,6 +898,7 @@ class QrListenerService : Service() {
             val guard = NotificationChannel(CH_GUARD, "Canlı QR Nöbeti", NotificationManager.IMPORTANCE_LOW)
             val alert = NotificationChannel(CH_ALERT, "Canlı QR Bildirimleri", NotificationManager.IMPORTANCE_HIGH).apply {
                 enableVibration(true)
+                setBypassDnd(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             nm.createNotificationChannel(guard)
@@ -991,19 +1009,59 @@ class QrListenerService : Service() {
         return null
     }
 
+    private fun playServiceAlert(volumePct: Int, vibeEnabled: Boolean) {
+        if (vibeEnabled) {
+            try {
+                val pattern = longArrayOf(0, 180, 80, 220)
+                val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib.vibrate(VibrationEffect.createWaveform(pattern, -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vib.vibrate(pattern, -1)
+                }
+            } catch (_: Exception) {}
+        }
+        if (volumePct <= 0) return
+        Thread {
+            try {
+                val vol = volumePct.coerceIn(1, 100)
+                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, vol)
+                tg.startTone(ToneGenerator.TONE_PROP_ACK, 260)
+                Thread.sleep(320)
+                tg.release()
+            } catch (_: Exception) {}
+        }.start()
+    }
+
     private fun wakeAndNotify(targetUrl: String, sender: String, userId: String, password: String, autoOpen: Boolean) {
+        val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
+        val volPct = prefs.getInt("volumePct", 25)
+        val vibeOn = prefs.getBoolean("vibeEnabled", true)
+        playServiceAlert(volPct, vibeOn)
+
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             @Suppress("DEPRECATION")
             val wl = pm.newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
                 "CanliQR:WakeAlert"
             )
-            wl.acquire(6_000L)
+            wl.acquire(8_000L)
         } catch (_: Exception) {}
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            )
             putExtra(MainActivity.EXTRA_AUTO_LOGIN_URL, targetUrl)
             putExtra(MainActivity.EXTRA_USER, userId)
             putExtra(MainActivity.EXTRA_PASS, password)
@@ -1019,9 +1077,13 @@ class QrListenerService : Service() {
         val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, CH_ALERT)
         else @Suppress("DEPRECATION") Notification.Builder(this)
 
+        @Suppress("DEPRECATION")
         val notif = b.setContentTitle("Yoklama QR Geldi ($sender)")
             .setContentText("Otomatik yoklama açılıyor...")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setCategory(Notification.CATEGORY_ALARM)
+            .setPriority(Notification.PRIORITY_MAX)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(pi)
             .setFullScreenIntent(pi, true)
             .setAutoCancel(true)
@@ -1031,6 +1093,7 @@ class QrListenerService : Service() {
         nm.notify(202, notif)
 
         if (autoOpen) {
+            try { pi.send() } catch (_: Exception) {}
             try { startActivity(launchIntent) } catch (_: Exception) {}
         }
     }
