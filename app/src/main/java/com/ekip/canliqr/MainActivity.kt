@@ -2,62 +2,25 @@ package com.ekip.canliqr
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
-import android.app.AlarmManager
-import android.app.KeyguardManager
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
-import android.content.BroadcastReceiver
+import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
-import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.Rect
-import android.graphics.SurfaceTexture
-import android.graphics.Typeface
+import android.graphics.*
 import android.graphics.drawable.GradientDrawable
-import android.hardware.camera2.*
-import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.Camera
 import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
+import android.media.AudioManager
+import android.media.RingtoneManager
+import android.media.ToneGenerator
 import android.net.Uri
-import android.os.Build
-import android.os.Bundle
-import android.os.Handler
-import android.os.HandlerThread
-import android.os.IBinder
-import android.os.Looper
-import android.os.PowerManager
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
+import android.net.http.SslError
+import android.os.*
 import android.provider.Settings
 import android.util.Base64
-import android.util.Size
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.ScaleGestureDetector
-import android.view.Surface
-import android.view.TextureView
-import android.view.View
-import android.view.ViewConfiguration
-import android.view.WindowManager
+import android.view.*
 import android.webkit.*
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
-import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.widget.AppCompatTextView
-import androidx.core.app.ActivityCompat
-import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
+import android.widget.*
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
@@ -65,903 +28,125 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Calendar
-import java.util.concurrent.Semaphore
-import java.util.concurrent.TimeUnit
-import kotlin.math.PI
+import java.util.concurrent.Executors
 import kotlin.math.abs
-import kotlin.math.exp
-import kotlin.math.hypot
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
-import kotlin.math.sin
 
-object NativeAlertPlayer {
-    fun playChimeAndVibrate(context: Context, volumePct: Int, vibeEnabled: Boolean) {
-        if (vibeEnabled) {
-            try {
-                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                    vm.defaultVibrator
-                } else {
-                    @Suppress("DEPRECATION")
-                    context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0L, 180L, 80L, 220L), -1))
-                } else {
-                    @Suppress("DEPRECATION")
-                    vibrator.vibrate(longArrayOf(0L, 180L, 80L, 220L), -1)
-                }
-            } catch (_: Exception) {}
-        }
-
-        if (volumePct <= 0) return
-
-        Thread {
-            try {
-                val sampleRate = 24000
-                val totalMs = 520
-                val numSamples = (sampleRate * totalMs) / 1000
-                val pcm = ShortArray(numSamples)
-                val ampScale = (volumePct.coerceIn(1, 100) / 100.0) * 32000.0
-
-                for (i in 0 until numSamples) {
-                    val tSec = i.toDouble() / sampleRate.toDouble()
-                    val isSecondNote = tSec >= 0.16
-                    val noteTime = if (isSecondNote) tSec - 0.16 else tSec
-                    val freq = if (isSecondNote) 987.77 else 659.25
-
-                    val attack = (noteTime / 0.012).coerceIn(0.0, 1.0)
-                    val decay = exp(-noteTime * 7.5)
-                    val env = attack * decay
-
-                    val fundamental = sin(2.0 * PI * freq * noteTime)
-                    val harmonic = 0.35 * sin(2.0 * PI * (freq * 2.0) * noteTime)
-                    val sampleVal = ((fundamental + harmonic) / 1.35) * env * ampScale
-                    pcm[i] = sampleVal.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                }
-
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-
-                val format = AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-
-                val track = AudioTrack.Builder()
-                    .setAudioAttributes(attrs)
-                    .setAudioFormat(format)
-                    .setBufferSizeInBytes(pcm.size * 2)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
-
-                track.write(pcm, 0, pcm.size)
-                track.play()
-                Thread.sleep(totalMs.toLong() + 80L)
-                track.stop()
-                track.release()
-            } catch (_: Exception) {}
-        }.start()
-    }
-}
-
-object QrScheduler {
-    const val ACTION_ALARM_TRIGGER = "com.ekip.canliqr.ALARM_TRIGGER"
-
-    fun isWithinActiveWindow(context: Context): Boolean {
-        val prefs = context.getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-        if (!prefs.getBoolean("isApproved", false)) return false
-        if (prefs.getBoolean("mode247", false)) return true
-
-        val cal = Calendar.getInstance()
-        val day = cal.get(Calendar.DAY_OF_WEEK)
-        if (day !in Calendar.MONDAY..Calendar.FRIDAY) return false
-
-        val minutesOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-        return minutesOfDay in (7 * 60 + 55)..(20 * 60 - 1)
-    }
-
-    fun scheduleNextBoundary(context: Context) {
-        val prefs = context.getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-        if (!prefs.getBoolean("isApproved", false) || prefs.getBoolean("mode247", false)) return
-
-        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(context, ScheduleReceiver::class.java).apply {
-            action = ACTION_ALARM_TRIGGER
-        }
-        val pi = PendingIntent.getBroadcast(
-            context,
-            3001,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val now = Calendar.getInstance()
-        val target = Calendar.getInstance()
-
-        if (isWithinActiveWindow(context)) {
-            target.set(Calendar.HOUR_OF_DAY, 20)
-            target.set(Calendar.MINUTE, 0)
-            target.set(Calendar.SECOND, 5)
-            target.set(Calendar.MILLISECOND, 0)
-        } else {
-            target.set(Calendar.HOUR_OF_DAY, 7)
-            target.set(Calendar.MINUTE, 55)
-            target.set(Calendar.SECOND, 0)
-            target.set(Calendar.MILLISECOND, 0)
-
-            if (!target.after(now)) {
-                target.add(Calendar.DAY_OF_YEAR, 1)
-            }
-            while (target.get(Calendar.DAY_OF_WEEK) !in Calendar.MONDAY..Calendar.FRIDAY) {
-                target.add(Calendar.DAY_OF_YEAR, 1)
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target.timeInMillis, pi)
-        } else {
-            am.set(AlarmManager.RTC_WAKEUP, target.timeInMillis, pi)
-        }
-    }
-
-    fun evaluateServiceState(context: Context) {
-        scheduleNextBoundary(context)
-        if (isWithinActiveWindow(context)) {
-            try {
-                val intent = Intent(context, QrListenerService::class.java)
-                ContextCompat.startForegroundService(context, intent)
-            } catch (_: Exception) {}
-        } else {
-            try {
-                context.stopService(Intent(context, QrListenerService::class.java))
-            } catch (_: Exception) {}
-        }
-    }
-}
-
-class ScheduleReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent?) {
-        QrScheduler.evaluateServiceState(context)
-    }
-}
-
-class NativeCamera2Overlay(
-    private val activity: Activity,
-    private val onFrameBase64: (String) -> Unit,
-    private val onGalleryRequested: () -> Unit,
-    private val onClosed: () -> Unit
-) {
-    val rootView: FrameLayout = FrameLayout(activity).apply {
-        visibility = View.GONE
-        setBackgroundColor(Color.BLACK)
-        isClickable = true
-        isFocusable = true
-    }
-
-    private val textureView = TextureView(activity)
-    private val focusBox = View(activity)
-    private val zoomBadge: TextView
-    private val torchBtn: TextView
-    private val zoomPills = mutableListOf<Pair<Float, TextView>>()
-
-    private var cameraDevice: CameraDevice? = null
-    private var captureSession: CameraCaptureSession? = null
-    private var previewBuilder: CaptureRequest.Builder? = null
-    private var cameraThread: HandlerThread? = null
-    private var cameraHandler: Handler? = null
-    private val cameraOpenCloseLock = Semaphore(1)
-
-    private var selectedCameraId: String? = null
-    private var sensorRect: Rect? = null
-    private var previewSize: Size = Size(1920, 1080)
-    private var maxZoom: Float = 6.0f
-    private var currentZoom: Float = 1.0f
-    private var torchOn: Boolean = false
-    private var hasFlash: Boolean = false
-
-    private val uiHandler = Handler(Looper.getMainLooper())
-    private var frameGrabActive = false
-    private var frameCounter = 0
-
-    private val scaleDetector: ScaleGestureDetector
-
-    init {
-        val density = activity.resources.displayMetrics.density
-
-        rootView.addView(
-            textureView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        // Dimmed viewfinder border
-        val reticleSize = (255 * density).toInt()
-        val reticle = View(activity).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                cornerRadius = 22 * density
-                setStroke((2.5f * density).toInt(), Color.parseColor("#10B981"))
-            }
-        }
-        rootView.addView(
-            reticle,
-            FrameLayout.LayoutParams(reticleSize, reticleSize, Gravity.CENTER)
-        )
-
-        // Tap-to-focus indicator box
-        val focusSize = (72 * density).toInt()
-        focusBox.apply {
-            visibility = View.GONE
-            background = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                cornerRadius = 14 * density
-                setStroke((2 * density).toInt(), Color.parseColor("#34D399"))
-            }
-        }
-        rootView.addView(focusBox, FrameLayout.LayoutParams(focusSize, focusSize))
-
-        // Top HUD bar
-        val topBar = FrameLayout(activity).apply {
-            setPadding(
-                (16 * density).toInt(),
-                (18 * density).toInt(),
-                (16 * density).toInt(),
-                (14 * density).toInt()
-            )
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#CC000000"), Color.TRANSPARENT)
-            )
-        }
-
-        val closeBtn = TextView(activity).apply {
-            text = "✕ Kapat"
-            setTextColor(Color.WHITE)
-            textSize = 13.5f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(
-                (14 * density).toInt(),
-                (9 * density).toInt(),
-                (14 * density).toInt(),
-                (9 * density).toInt()
-            )
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#D918181D"))
-                cornerRadius = 10 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#2EFFFFFF"))
-            }
-            setOnClickListener { close() }
-        }
-        topBar.addView(
-            closeBtn,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.START or Gravity.CENTER_VERTICAL
-            )
-        )
-
-        torchBtn = TextView(activity).apply {
-            text = "Flaş"
-            setTextColor(Color.parseColor("#E4E4E7"))
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(
-                (14 * density).toInt(),
-                (9 * density).toInt(),
-                (14 * density).toInt(),
-                (9 * density).toInt()
-            )
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#D918181D"))
-                cornerRadius = 10 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#2EFFFFFF"))
-            }
-            setOnClickListener { toggleTorch() }
-        }
-        topBar.addView(
-            torchBtn,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            )
-        )
-
-        zoomBadge = TextView(activity).apply {
-            text = "HD • 1.0x"
-            setTextColor(Color.parseColor("#10B981"))
-            textSize = 12.5f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(
-                (11 * density).toInt(),
-                (8 * density).toInt(),
-                (11 * density).toInt(),
-                (8 * density).toInt()
-            )
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#D909090B"))
-                cornerRadius = 8 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#5510B981"))
-            }
-        }
-        topBar.addView(
-            zoomBadge,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.END or Gravity.CENTER_VERTICAL
-            )
-        )
-
-        rootView.addView(
-            topBar,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
-            )
-        )
-
-        // Bottom HUD bar
-        val bottomBar = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(
-                (16 * density).toInt(),
-                (18 * density).toInt(),
-                (16 * density).toInt(),
-                (26 * density).toInt()
-            )
-            background = GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(Color.parseColor("#E6000000"), Color.TRANSPARENT)
-            )
-        }
-
-        val pillsRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-
-        listOf(1.0f, 2.0f, 3.0f, 5.0f).forEach { z ->
-            val pill = TextView(activity).apply {
-                text = "${z.toInt()}x"
-                textSize = 12.5f
-                typeface = Typeface.MONOSPACE
-                setTypeface(typeface, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                setPadding(
-                    (15 * density).toInt(),
-                    (7 * density).toInt(),
-                    (15 * density).toInt(),
-                    (7 * density).toInt()
-                )
-                setOnClickListener { setZoom(z) }
-            }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                setMargins((5 * density).toInt(), 0, (5 * density).toInt(), 0)
-            }
-            pillsRow.addView(pill, lp)
-            zoomPills.add(z to pill)
-        }
-        bottomBar.addView(pillsRow)
-
-        val bottomActions = FrameLayout(activity).apply {
-            setPadding(0, (14 * density).toInt(), 0, 0)
-        }
-
-        val galleryBtn = TextView(activity).apply {
-            text = "Galeri"
-            setTextColor(Color.parseColor("#F4F4F5"))
-            textSize = 12.5f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(
-                (14 * density).toInt(),
-                (10 * density).toInt(),
-                (14 * density).toInt(),
-                (10 * density).toInt()
-            )
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E618181D"))
-                cornerRadius = 10 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#2EFFFFFF"))
-            }
-            setOnClickListener {
-                close()
-                onGalleryRequested()
-            }
-        }
-        bottomActions.addView(
-            galleryBtn,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.START or Gravity.CENTER_VERTICAL
-            )
-        )
-
-        val hintText = TextView(activity).apply {
-            text = "Netlemek için dokun • 2 parmak zoom"
-            setTextColor(Color.parseColor("#A1A1AA"))
-            textSize = 12f
-        }
-        bottomActions.addView(
-            hintText,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.END or Gravity.CENTER_VERTICAL
-            )
-        )
-
-        bottomBar.addView(bottomActions)
-        rootView.addView(
-            bottomBar,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM
-            )
-        )
-
-        scaleDetector = ScaleGestureDetector(
-            activity,
-            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    setZoom(currentZoom * detector.scaleFactor)
-                    return true
-                }
-            }
-        )
-
-        var downX = 0f
-        var downY = 0f
-        var multiTouch = false
-        textureView.setOnTouchListener { _, event ->
-            scaleDetector.onTouchEvent(event)
-            if (event.pointerCount > 1) multiTouch = true
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.x
-                    downY = event.y
-                    multiTouch = false
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!multiTouch && hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) < 25.0) {
-                        triggerTapToFocus(event.x, event.y)
-                    }
-                }
-            }
-            true
-        }
-
-        updateZoomUI()
-    }
-
-    fun isOpen(): Boolean = rootView.visibility == View.VISIBLE
-
-    fun open() {
-        if (isOpen()) return
-        rootView.visibility = View.VISIBLE
-        currentZoom = 1.0f
-        torchOn = false
-        updateZoomUI()
-        updateTorchUI()
-        startBackgroundThread()
-
-        if (textureView.isAvailable) {
-            openCameraInternal(textureView.width, textureView.height)
-        } else {
-            textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                    openCameraInternal(width, height)
-                }
-                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-                    configureTransform(width, height)
-                }
-                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
-                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
-            }
-        }
-    }
-
-    fun close() {
-        frameGrabActive = false
-        uiHandler.removeCallbacks(frameGrabRunnable)
-        closeCameraInternal()
-        stopBackgroundThread()
-        if (rootView.visibility == View.VISIBLE) {
-            rootView.visibility = View.GONE
-            onClosed()
-        }
-    }
-
-    private fun startBackgroundThread() {
-        if (cameraThread != null) return
-        cameraThread = HandlerThread("CanliQRCamera2").apply { start() }
-        cameraHandler = Handler(cameraThread!!.looper)
-    }
-
-    private fun stopBackgroundThread() {
-        try {
-            cameraThread?.quitSafely()
-            cameraThread?.join(500)
-        } catch (_: Exception) {}
-        cameraThread = null
-        cameraHandler = null
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun openCameraInternal(viewWidth: Int, viewHeight: Int) {
-        val manager = activity.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        try {
-            var bestId: String? = null
-            var bestArea = 0L
-
-            for (id in manager.cameraIdList) {
-                val chars = manager.getCameraCharacteristics(id)
-                val facing = chars.get(CameraCharacteristics.LENS_FACING)
-                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
-                    val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                    val area = if (active != null) active.width().toLong() * active.height().toLong() else 1L
-                    if (bestId == null || area > bestArea) {
-                        bestArea = area
-                        bestId = id
-                    }
-                }
-            }
-            if (bestId == null && manager.cameraIdList.isNotEmpty()) {
-                bestId = manager.cameraIdList[0]
-            }
-            selectedCameraId = bestId ?: return
-
-            val chars = manager.getCameraCharacteristics(bestId)
-            sensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-            hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            torchBtn.visibility = if (hasFlash) View.VISIBLE else View.GONE
-
-            val hwMaxZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
-            maxZoom = hwMaxZoom.coerceIn(2.0f, 10.0f)
-
-            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val sizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: arrayOf(Size(1920, 1080))
-            previewSize = chooseOptimalSize(sizes)
-
-            configureTransform(viewWidth, viewHeight)
-
-            if (!cameraOpenCloseLock.tryAcquire(2500, TimeUnit.MILLISECONDS)) return
-
-            manager.openCamera(
-                bestId,
-                object : CameraDevice.StateCallback() {
-                    override fun onOpened(camera: CameraDevice) {
-                        cameraOpenCloseLock.release()
-                        cameraDevice = camera
-                        createPreviewSession()
-                    }
-
-                    override fun onDisconnected(camera: CameraDevice) {
-                        cameraOpenCloseLock.release()
-                        camera.close()
-                        cameraDevice = null
-                    }
-
-                    override fun onError(camera: CameraDevice, error: Int) {
-                        cameraOpenCloseLock.release()
-                        camera.close()
-                        cameraDevice = null
-                    }
-                },
-                cameraHandler
-            )
-        } catch (_: Exception) {
-            cameraOpenCloseLock.release()
-        }
-    }
-
-    private fun chooseOptimalSize(choices: Array<Size>): Size {
-        // Pick crisp Full HD (1920x1080 or 1440x1080) without exceeding 1920px width for 60fps smoothness
-        val hdCandidates = choices.filter { it.width in 1280..1920 && it.height in 720..1440 }
-        if (hdCandidates.isNotEmpty()) {
-            return hdCandidates.maxByOrNull { it.width * it.height } ?: hdCandidates[0]
-        }
-        return choices.minByOrNull { abs(it.width - 1920) + abs(it.height - 1080) } ?: Size(1280, 720)
-    }
-
-    private fun configureTransform(viewWidth: Int, viewHeight: Int) {
-        if (viewWidth <= 0 || viewHeight <= 0) return
-        val matrix = Matrix()
-        val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
-        // Camera sensor in portrait has width=previewSize.height, height=previewSize.width
-        val camW = previewSize.height.toFloat()
-        val camH = previewSize.width.toFloat()
-        val camAspect = camW / camH
-
-        var scaleX = 1f
-        var scaleY = 1f
-        if (camAspect > viewAspect) {
-            scaleX = camAspect / viewAspect
-        } else {
-            scaleY = viewAspect / camAspect
-        }
-        matrix.setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
-        textureView.setTransform(matrix)
-    }
-
-    private fun createPreviewSession() {
-        val device = cameraDevice ?: return
-        val st = textureView.surfaceTexture ?: return
-        st.setDefaultBufferSize(previewSize.width, previewSize.height)
-        val surface = Surface(st)
-
-        try {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-            builder.addTarget(surface)
-            applyHighQualityControls(builder)
-            previewBuilder = builder
-
-            @Suppress("DEPRECATION")
-            device.createCaptureSession(
-                listOf(surface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) return
-                        captureSession = session
-                        updateRepeatingRequest()
-                        uiHandler.post {
-                            frameGrabActive = true
-                            frameCounter = 0
-                            uiHandler.postDelayed(frameGrabRunnable, 220)
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {}
-                },
-                cameraHandler
-            )
-        } catch (_: Exception) {}
-    }
-
-    private fun applyHighQualityControls(builder: CaptureRequest.Builder) {
-        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-        builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
-        builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
-        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-        builder.set(
-            CaptureRequest.FLASH_MODE,
-            if (torchOn && hasFlash) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
-        )
-
-        val rect = sensorRect
-        if (rect != null && currentZoom > 1.0f) {
-            val cropW = (rect.width() / currentZoom).roundToInt()
-            val cropH = (rect.height() / currentZoom).roundToInt()
-            val left = (rect.width() - cropW) / 2
-            val top = (rect.height() - cropH) / 2
-            builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
-        } else if (rect != null) {
-            builder.set(CaptureRequest.SCALER_CROP_REGION, rect)
-        }
-    }
-
-    private fun updateRepeatingRequest() {
-        val session = captureSession ?: return
-        val builder = previewBuilder ?: return
-        try {
-            applyHighQualityControls(builder)
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
-        } catch (_: Exception) {}
-    }
-
-    private fun setZoom(z: Float) {
-        currentZoom = z.coerceIn(1.0f, maxZoom)
-        updateZoomUI()
-        updateRepeatingRequest()
-    }
-
-    private fun updateZoomUI() {
-        val rounded = (currentZoom * 10f).roundToInt() / 10f
-        zoomBadge.text = "${previewSize.height}p • ${rounded}x"
-        val density = activity.resources.displayMetrics.density
-        for ((zVal, pill) in zoomPills) {
-            val active = abs(zVal - currentZoom) < 0.35f
-            pill.setTextColor(if (active) Color.parseColor("#052E16") else Color.parseColor("#D4D4D8"))
-            pill.background = GradientDrawable().apply {
-                setColor(if (active) Color.parseColor("#10B981") else Color.parseColor("#E018181D"))
-                cornerRadius = 20 * density
-                if (!active) setStroke((1 * density).toInt(), Color.parseColor("#28FFFFFF"))
-            }
-        }
-    }
-
-    private fun toggleTorch() {
-        if (!hasFlash) return
-        torchOn = !torchOn
-        updateTorchUI()
-        updateRepeatingRequest()
-    }
-
-    private fun updateTorchUI() {
-        val density = activity.resources.displayMetrics.density
-        torchBtn.text = if (torchOn) "Flaş Açık" else "Flaş"
-        torchBtn.setTextColor(if (torchOn) Color.parseColor("#052E16") else Color.parseColor("#E4E4E7"))
-        torchBtn.background = GradientDrawable().apply {
-            setColor(if (torchOn) Color.parseColor("#10B981") else Color.parseColor("#D918181D"))
-            cornerRadius = 10 * density
-            if (!torchOn) setStroke((1 * density).toInt(), Color.parseColor("#2EFFFFFF"))
-        }
-    }
-
-    private fun triggerTapToFocus(touchX: Float, touchY: Float) {
-        val half = focusBox.width / 2f
-        focusBox.x = (touchX - half).coerceIn(0f, max(0f, (rootView.width - focusBox.width).toFloat()))
-        focusBox.y = (touchY - half).coerceIn(0f, max(0f, (rootView.height - focusBox.height).toFloat()))
-        focusBox.visibility = View.VISIBLE
-        uiHandler.removeCallbacks(hideFocusRunnable)
-        uiHandler.postDelayed(hideFocusRunnable, 950)
-
-        val session = captureSession ?: return
-        val builder = previewBuilder ?: return
-        val rect = sensorRect ?: return
-        val vw = textureView.width.coerceAtLeast(1)
-        val vh = textureView.height.coerceAtLeast(1)
-
-        try {
-            val activeCrop = builder.get(CaptureRequest.SCALER_CROP_REGION) ?: rect
-            // Portrait sensor orientation (90 deg): screen Y -> sensor X, screen (1 - X) -> sensor Y
-            val normX = (touchY / vh.toFloat()).coerceIn(0.05f, 0.95f)
-            val normY = (1f - (touchX / vw.toFloat())).coerceIn(0.05f, 0.95f)
-
-            val cx = activeCrop.left + (normX * activeCrop.width()).toInt()
-            val cy = activeCrop.top + (normY * activeCrop.height()).toInt()
-            val boxW = (activeCrop.width() * 0.14f).toInt().coerceAtLeast(80)
-            val boxH = (activeCrop.height() * 0.14f).toInt().coerceAtLeast(80)
-
-            val mRect = Rect(
-                (cx - boxW).coerceIn(rect.left, rect.right - 1),
-                (cy - boxH).coerceIn(rect.top, rect.bottom - 1),
-                (cx + boxW).coerceIn(rect.left + 1, rect.right),
-                (cy + boxH).coerceIn(rect.top + 1, rect.bottom)
-            )
-            val metering = arrayOf(MeteringRectangle(mRect, MeteringRectangle.METERING_WEIGHT_MAX - 1))
-
-            builder.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
-            builder.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-            session.capture(builder.build(), null, cameraHandler)
-
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
-
-            cameraHandler?.postDelayed({
-                if (captureSession != null && previewBuilder != null) {
-                    previewBuilder?.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                    updateRepeatingRequest()
-                }
-            }, 1400)
-        } catch (_: Exception) {}
-    }
-
-    private val hideFocusRunnable = Runnable {
-        focusBox.visibility = View.GONE
-    }
-
-    private val frameGrabRunnable: Runnable = object : Runnable {
-        override fun run() {
-            if (!frameGrabActive || !isOpen()) return
-            try {
-                if (textureView.isAvailable) {
-                    frameCounter++
-                    val fullBmp = textureView.getBitmap(720, 960)
-                    if (fullBmp != null) {
-                        val sendBmp = if (frameCounter % 2 == 0) {
-                            // Alternate pass: crop center 55% viewfinder at full pixel density for distant boards
-                            val cw = (fullBmp.width * 0.56f).toInt()
-                            val ch = (fullBmp.height * 0.56f).toInt()
-                            val sx = (fullBmp.width - cw) / 2
-                            val sy = (fullBmp.height - ch) / 2
-                            Bitmap.createBitmap(fullBmp, sx, sy, cw, ch)
-                        } else {
-                            fullBmp
-                        }
-                        val out = ByteArrayOutputStream()
-                        sendBmp.compress(Bitmap.CompressFormat.JPEG, 86, out)
-                        if (sendBmp !== fullBmp) sendBmp.recycle()
-                        fullBmp.recycle()
-
-                        val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                        onFrameBase64(b64)
-                    }
-                }
-            } catch (_: Exception) {}
-            if (frameGrabActive) {
-                uiHandler.postDelayed(this, 170)
-            }
-        }
-    }
-
-    private fun closeCameraInternal() {
-        try {
-            cameraOpenCloseLock.acquire()
-            captureSession?.close()
-            captureSession = null
-            cameraDevice?.close()
-            cameraDevice = null
-        } catch (_: Exception) {
-        } finally {
-            cameraOpenCloseLock.release()
-        }
-    }
-}
-
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
 
     companion object {
+        const val WEB_APP_URL = "https://enchanting-cassata-09e9b3.netlify.app"
+        const val DEFAULT_ROOM = "ekip-qr-9x82kLp74vQ_2026"
         const val EXTRA_AUTO_LOGIN_URL = "extra_auto_login_url"
         const val EXTRA_USER = "extra_user"
         const val EXTRA_PASS = "extra_pass"
-        private const val FILE_CHOOSER_REQ = 1001
-        private const val CAMERA_PERM_REQ = 1002
+        private const val REQ_PERMISSIONS = 1001
+        private const val REQ_FILE_CHOOSER = 1002
     }
 
-    private val WEB_APP_URL = "https://enchanting-cassata-09e9b3.netlify.app"
-
+    private lateinit var rootLayout: FrameLayout
     private lateinit var mainWebView: WebView
-    private lateinit var loginContainer: FrameLayout
+
+    // Auto-Login Overlay (Beyaz Ekran Korumalı)
+    private lateinit var loginOverlay: FrameLayout
     private lateinit var loginWebView: WebView
-    private lateinit var closeBtn: DraggableCloseButton
-    private lateinit var nativeCameraOverlay: NativeCamera2Overlay
+    private lateinit var loginProgressBar: ProgressBar
+    private var currentLoginUrl: String = ""
+    private var pendingLoginUser: String = ""
+    private var pendingLoginPass: String = ""
+    private var autoFillInjected: Boolean = false
+
+    // Native HD Camera Overlay
+    private var cameraOverlay: FrameLayout? = null
+    @Suppress("DEPRECATION")
+    private var camera: Camera? = null
+    private var flashOn = false
+    private var currentZoomIdx = 0
+    private var lastFrameSentMs = 0L
+    private var isCameraActive = false
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private var openCameraAfterPerm = false
-
-    private var pendingUser = ""
-    private var pendingPass = ""
-    private var shouldInjectLogin = false
-
-    private var lastAutoLoginUrl = ""
-    private var lastAutoLoginTime = 0L
+    private val ioExecutor = Executors.newCachedThreadPool()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableLockScreenWake()
 
+        // Kilit ekranı üstünde açılma ve ekran uyandırma
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            )
+        }
+
+        rootLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#09090b"))
+        }
+        setContentView(rootLayout)
+
+        setupMainWebView()
+        setupLoginOverlay()
         requestNeededPermissions()
-        QrScheduler.evaluateServiceState(this)
+        ensureListenerServiceRunning()
 
-        val density = resources.displayMetrics.density
-        val root = FrameLayout(this)
+        handleIncomingIntent(intent)
+    }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val url = intent?.getStringExtra(EXTRA_AUTO_LOGIN_URL) ?: return
+        val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
+        val user = intent.getStringExtra(EXTRA_USER) ?: prefs.getString("userId", "") ?: ""
+        val pass = intent.getStringExtra(EXTRA_PASS) ?: prefs.getString("password", "") ?: ""
+        intent.removeExtra(EXTRA_AUTO_LOGIN_URL)
+        openLoginOverlay(url, user, pass)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupMainWebView() {
         mainWebView = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.allowFileAccess = true
-            settings.allowContentAccess = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            webViewClient = WebViewClient()
-            webChromeClient = object : WebChromeClient() {
-                override fun getDefaultVideoPoster(): Bitmap {
-                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-                }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor("#09090b"))
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                allowFileAccess = true
+                allowContentAccess = true
+                // v8: Netlify güncellemeleri anında düşsün diye önbellek kapalı
+                cacheMode = WebSettings.LOAD_NO_CACHE
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            }
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            clearCache(true)
 
-                override fun onPermissionRequest(request: PermissionRequest) {
-                    runOnUiThread { request.grant(request.resources) }
+            addJavascriptInterface(AndroidBridge(), "AndroidBridge")
+
+            webViewClient = object : WebViewClient() {
+                override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                    handler?.proceed()
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    mainHandler.post { request?.grant(request.resources) }
                 }
 
                 override fun onShowFileChooser(
@@ -971,416 +156,570 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     this@MainActivity.filePathCallback?.onReceiveValue(null)
                     this@MainActivity.filePathCallback = filePathCallback
-
-                    val pickIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "image/*"
-                    }
-                    val chooser = Intent.createChooser(pickIntent, "QR Fotoğrafı Seç")
                     return try {
+                        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "image/*"
+                        }
                         @Suppress("DEPRECATION")
-                        startActivityForResult(chooser, FILE_CHOOSER_REQ)
+                        startActivityForResult(Intent.createChooser(intent, "QR Fotoğrafı Seç"), REQ_FILE_CHOOSER)
                         true
-                    } catch (_: Exception) {
-                        this@MainActivity.filePathCallback?.onReceiveValue(null)
+                    } catch (e: Exception) {
                         this@MainActivity.filePathCallback = null
                         false
                     }
                 }
             }
-            addJavascriptInterface(AndroidBridge(), "AndroidBridge")
         }
 
-        nativeCameraOverlay = NativeCamera2Overlay(
-            activity = this,
-            onFrameBase64 = { b64 ->
-                mainWebView.evaluateJavascript("if(window.onNativeCameraFrame){window.onNativeCameraFrame('$b64');}", null)
-            },
-            onGalleryRequested = {
-                mainWebView.evaluateJavascript("if(window.triggerGalleryFromNative){window.triggerGalleryFromNative();}", null)
-            },
-            onClosed = {}
-        )
+        rootLayout.addView(mainWebView)
+        mainWebView.loadUrl("$WEB_APP_URL?v=8&t=${System.currentTimeMillis()}")
+    }
 
-        loginContainer = FrameLayout(this).apply {
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupLoginOverlay() {
+        loginOverlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor("#09090b"))
             visibility = View.GONE
-            setBackgroundColor(Color.WHITE)
         }
 
         loginWebView = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.WHITE)
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                loadWithOverviewMode = true
+                useWideViewPort = true
+                builtInZoomControls = true
+                displayZoomControls = false
+                javaScriptCanOpenWindowsAutomatically = true
+                setSupportMultipleWindows(false)
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                cacheMode = WebSettings.LOAD_DEFAULT
+                // Güncel Chrome Mobile User-Agent (eski/uyumsuz WebView beyaz ekranını önler)
+                userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            }
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    loginProgressBar.progress = newProgress
+                    loginProgressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                }
+            }
+
             webViewClient = object : WebViewClient() {
+                override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                    // Üniversite portalı SSL ara sertifika sorunlarında beyaz ekranda kalmayı önler
+                    handler?.proceed()
+                }
+
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val u = request?.url?.toString() ?: return false
+                    if (u.startsWith("http://") || u.startsWith("https://")) {
+                        currentLoginUrl = u
+                        return false
+                    }
+                    return true
+                }
+
+                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                    if (request?.isForMainFrame == true) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Sayfa yüklenemedi, alttan 'Tarayıcıda Aç' deneyebilirsin.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    if (!shouldInjectLogin || pendingUser.isEmpty() || pendingPass.isEmpty()) return
-
-                    val qUser = JSONObject.quote(pendingUser)
-                    val qPass = JSONObject.quote(pendingPass)
-
-                    val js = """
-                        (function() {
-                          var attempts = 0;
-                          var timer = setInterval(function() {
-                            attempts++;
-                            if (attempts > 35) { clearInterval(timer); return; }
-
-                            function getDocs() {
-                              var docs = [document];
-                              var frames = document.querySelectorAll('iframe');
-                              for (var f = 0; f < frames.length; f++) {
-                                try {
-                                  if (frames[f].contentDocument) docs.push(frames[f].contentDocument);
-                                } catch (e) {}
-                              }
-                              return docs;
-                            }
-
-                            var targetDoc = null;
-                            var passEl = null;
-                            var docs = getDocs();
-                            for (var d = 0; d < docs.length; d++) {
-                              var p = docs[d].querySelector('input[type="password"]');
-                              if (p) { targetDoc = docs[d]; passEl = p; break; }
-                            }
-
-                            if (!passEl || passEl.dataset.qrFilled) return;
-                            passEl.dataset.qrFilled = '1';
-                            clearInterval(timer);
-
-                            var u = $qUser;
-                            var p = $qPass;
-
-                            function fill(el, val) {
-                              if (!el) return;
-                              el.focus();
-                              el.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'a' }));
-                              var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-                              if (setter && setter.set) setter.set.call(el, val);
-                              else el.value = val;
-                              el.dispatchEvent(new Event('input', { bubbles: true }));
-                              el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'a' }));
-                              el.dispatchEvent(new Event('change', { bubbles: true }));
-                              el.blur();
-                            }
-
-                            var inputs = Array.from(targetDoc.querySelectorAll('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])'));
-                            var userEl = inputs.find(function(i) {
-                              return /user|id|mail|tc|ogr|no|login|ad|kullanici/i.test((i.name||'') + (i.id||'') + (i.placeholder||''));
-                            }) || inputs[0];
-
-                            fill(userEl, u);
-                            fill(passEl, p);
-
-                            function triggerLogin() {
-                              var form = passEl.closest('form');
-                              var scope = form || targetDoc;
-                              var candidates = Array.from(scope.querySelectorAll('button, input[type="submit"], input[type="button"], a, [role="button"]')).filter(function(el) {
-                                var rect = el.getBoundingClientRect();
-                                return rect.width > 0 && rect.height > 0;
-                              });
-
-                              var btn = candidates.find(function(b) {
-                                var txt = (b.innerText || b.textContent || b.value || '').toLocaleLowerCase('tr-TR').trim();
-                                if (txt.indexOf('devlet') !== -1 || txt.indexOf('unuttum') !== -1 || txt.indexOf('kayıt') !== -1) return false;
-                                return txt === 'giriş yap' || txt === 'giris yap' || txt === 'oturum aç' || txt === 'giriş';
-                              }) || candidates.find(function(b) {
-                                var txt = (b.innerText || b.textContent || b.value || '').toLocaleLowerCase('tr-TR').trim();
-                                if (txt.indexOf('devlet') !== -1 || txt.indexOf('unuttum') !== -1 || txt.indexOf('kayıt') !== -1) return false;
-                                return /giriş|giris|login|oturum|onay|devam/.test(txt);
-                              }) || scope.querySelector('button[type="submit"], input[type="submit"]');
-
-                              if (btn) {
-                                btn.disabled = false;
-                                btn.removeAttribute('disabled');
-                                btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-                                btn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-                                btn.click();
-                              }
-
-                              passEl.focus();
-                              passEl.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 }));
-                              passEl.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 }));
-
-                              if (form) {
-                                try {
-                                  if (form.requestSubmit) form.requestSubmit();
-                                  else form.submit();
-                                } catch (e) {}
-                              }
-                            }
-
-                            setTimeout(triggerLogin, 350);
-                            setTimeout(triggerLogin, 1100);
-                          }, 150);
-                        })();
-                    """.trimIndent()
-
-                    view?.evaluateJavascript(js, null)
+                    loginProgressBar.visibility = View.GONE
+                    if (!autoFillInjected && pendingLoginUser.isNotEmpty() && pendingLoginPass.isNotEmpty()) {
+                        autoFillInjected = true
+                        injectAutoLoginJs(view, pendingLoginUser, pendingLoginPass)
+                    }
                 }
             }
         }
 
-        closeBtn = DraggableCloseButton(this).apply {
+        loginProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(4),
+                Gravity.TOP
+            )
+            max = 100
+            visibility = View.GONE
+        }
+
+        // Alt Yüzer Kontrol Çubuğu: "✕ QR Odasına Dön" + "Tarayıcıda Aç"
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = dp(22)
+            }
+        }
+
+        val closeBtn = Button(this).apply {
             text = "✕ QR Odasına Dön"
             setTextColor(Color.WHITE)
-            textSize = 13.5f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(
-                (16 * density).toInt(),
-                (11 * density).toInt(),
-                (16 * density).toInt(),
-                (11 * density).toInt()
-            )
+            textSize = 13f
+            isAllCaps = false
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#18181D"))
-                cornerRadius = 24 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#10B981"))
+                setColor(Color.parseColor("#E6111114"))
+                setStroke(dp(1), Color.parseColor("#10b981"))
+                cornerRadius = dp(24).toFloat()
             }
-            elevation = 8 * density
+            setOnClickListener { closeLoginOverlay() }
+        }
+
+        val extBtn = Button(this).apply {
+            text = "Tarayıcıda Aç"
+            setTextColor(Color.parseColor("#10b981"))
+            textSize = 13f
+            isAllCaps = false
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E6111114"))
+                setStroke(dp(1), Color.parseColor("#3f3f46"))
+                cornerRadius = dp(24).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(8) }
             setOnClickListener {
-                closeLoginOverlay()
-            }
-        }
-
-        val btnParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-        }
-
-        loginContainer.addView(loginWebView, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ))
-        loginContainer.addView(closeBtn, btnParams)
-
-        loginContainer.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
-            val containerW = right - left
-            val containerH = bottom - top
-            if (containerW <= 0 || containerH <= 0 || closeBtn.width <= 0 || closeBtn.height <= 0) return@addOnLayoutChangeListener
-
-            val maxW = (containerW - closeBtn.width).toFloat().coerceAtLeast(0f)
-            val maxH = (containerH - closeBtn.height).toFloat().coerceAtLeast(0f)
-
-            if (!closeBtn.hasCustomPosition) {
-                closeBtn.x = maxW / 2f
-                closeBtn.y = (maxH - 24f * density).coerceAtLeast(0f)
-            } else {
-                closeBtn.x = closeBtn.x.coerceIn(0f, maxW)
-                closeBtn.y = closeBtn.y.coerceIn(0f, maxH)
-            }
-        }
-
-        root.addView(mainWebView)
-        root.addView(nativeCameraOverlay.rootView)
-        root.addView(loginContainer)
-        setContentView(root)
-
-        mainWebView.loadUrl(WEB_APP_URL)
-        handleIncomingAutoLoginIntent(intent)
-    }
-
-    override fun onPause() {
-        if (nativeCameraOverlay.isOpen()) {
-            nativeCameraOverlay.close()
-        }
-        super.onPause()
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == CAMERA_PERM_REQ && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            if (openCameraAfterPerm) {
-                openCameraAfterPerm = false
-                nativeCameraOverlay.open()
-            }
-        }
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == FILE_CHOOSER_REQ) {
-            val results: Array<Uri>? = if (resultCode == Activity.RESULT_OK && data != null) {
-                val clip = data.clipData
-                val dataStr = data.dataString
-                when {
-                    clip != null && clip.itemCount > 0 -> Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
-                    dataStr != null -> arrayOf(Uri.parse(dataStr))
-                    data.data != null -> arrayOf(data.data!!)
-                    else -> null
-                }
-            } else {
-                null
-            }
-            filePathCallback?.onReceiveValue(results)
-            filePathCallback = null
-            return
-        }
-        @Suppress("DEPRECATION")
-        super.onActivityResult(requestCode, resultCode, data)
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        enableLockScreenWake()
-        handleIncomingAutoLoginIntent(intent)
-    }
-
-    private fun enableLockScreenWake() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-            try {
-                val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-                km.requestDismissKeyguard(this, null)
-            } catch (_: Exception) {}
-        } else {
-            @Suppress("DEPRECATION")
-            window.addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-            )
-        }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-    }
-
-    private fun requestNeededPermissions() {
-        val perms = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            perms.add(Manifest.permission.CAMERA)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                perms.add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-        if (perms.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
-        }
-
-        val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-        if (!prefs.getBoolean("battery_prompted", false)) {
-            prefs.edit().putBoolean("battery_prompted", true).apply()
-            requestBatteryExemption()
-        }
-    }
-
-    @SuppressLint("BatteryLife")
-    private fun requestBatteryExemption() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                try {
-                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                        data = Uri.parse("package:$packageName")
-                    }
-                    startActivity(intent)
-                } catch (_: Exception) {
-                    openAppDetailsSettings()
+                if (currentLoginUrl.isNotEmpty()) {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentLoginUrl)))
+                    } catch (_: Exception) {}
                 }
             }
         }
+
+        bottomBar.addView(closeBtn)
+        bottomBar.addView(extBtn)
+
+        loginOverlay.addView(loginWebView)
+        loginOverlay.addView(loginProgressBar)
+        loginOverlay.addView(bottomBar)
+        rootLayout.addView(loginOverlay)
     }
 
-    private fun openAppDetailsSettings() {
-        try {
-            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.parse("package:$packageName")
-            }
-            startActivity(intent)
-        } catch (_: Exception) {}
-    }
-
-    private fun handleIncomingAutoLoginIntent(intent: Intent?) {
-        if (intent == null) return
-        val url = intent.getStringExtra(EXTRA_AUTO_LOGIN_URL) ?: return
-        val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-        val user = intent.getStringExtra(EXTRA_USER) ?: prefs.getString("userId", "") ?: ""
-        val pass = intent.getStringExtra(EXTRA_PASS) ?: prefs.getString("password", "") ?: ""
-        intent.removeExtra(EXTRA_AUTO_LOGIN_URL)
-
-        if (url.isNotEmpty() && user.isNotEmpty() && pass.isNotEmpty()) {
-            triggerAutoLogin(url, user, pass)
+    private fun openLoginOverlay(url: String, user: String, pass: String) {
+        mainHandler.post {
+            currentLoginUrl = url
+            pendingLoginUser = user
+            pendingLoginPass = pass
+            autoFillInjected = false
+            loginOverlay.visibility = View.VISIBLE
+            loginProgressBar.visibility = View.VISIBLE
+            loginWebView.loadUrl(url)
         }
-    }
-
-    private fun triggerAutoLogin(url: String, userId: String, password: String) {
-        val now = System.currentTimeMillis()
-        if (url == lastAutoLoginUrl && now - lastAutoLoginTime < 25_000L && loginContainer.visibility == View.VISIBLE) {
-            return
-        }
-        lastAutoLoginUrl = url
-        lastAutoLoginTime = now
-
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.cancel(2002)
-
-        pendingUser = userId
-        pendingPass = password
-        shouldInjectLogin = true
-        loginContainer.visibility = View.VISIBLE
-        loginWebView.loadUrl(url)
     }
 
     private fun closeLoginOverlay() {
-        shouldInjectLogin = false
-        loginContainer.visibility = View.GONE
-        loginWebView.loadUrl("about:blank")
+        mainHandler.post {
+            loginOverlay.visibility = View.GONE
+            loginWebView.stopLoading()
+            loginWebView.loadUrl("about:blank")
+        }
     }
 
-    inner class AndroidBridge {
-        @JavascriptInterface
-        fun openNativeCamera() {
-            runOnUiThread {
-                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                    nativeCameraOverlay.open()
-                } else {
-                    openCameraAfterPerm = true
-                    ActivityCompat.requestPermissions(this@MainActivity, arrayOf(Manifest.permission.CAMERA), CAMERA_PERM_REQ)
+    private fun injectAutoLoginJs(view: WebView?, user: String, pass: String) {
+        val uEsc = JSONObject.quote(user)
+        val pEsc = JSONObject.quote(pass)
+        val js = """
+            (function() {
+              try {
+                var u = $uEsc, p = $pEsc;
+                var inputs = Array.from(document.querySelectorAll('input'));
+                var passEl = inputs.find(function(i){ return i.type === 'password' && i.offsetParent !== null; })
+                          || inputs.find(function(i){ return i.type === 'password'; });
+                var userEl = inputs.find(function(i){
+                  return (i.type === 'text' || i.type === 'email' || i.type === 'number') && i.offsetParent !== null && !i.readOnly && !i.disabled;
+                });
+                function setVal(el, val) {
+                  if (!el) return;
+                  var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                  setter.call(el, val);
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                if (userEl && passEl) {
+                  setVal(userEl, u);
+                  setVal(passEl, p);
+                  setTimeout(function() {
+                    var btn = document.querySelector('button[type="submit"], input[type="submit"], button.btn-primary, button');
+                    if (btn) btn.click();
+                    else if (passEl.form) passEl.form.submit();
+                  }, 350);
+                }
+              } catch(e) {}
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
+    }
+
+    // =========================================================================
+    // NATIVE HD CAMERA OVERLAY (Yüksek Çözünürlük + Flaş + Zoom + Galeri)
+    // =========================================================================
+    @Suppress("DEPRECATION")
+    private fun openNativeCameraOverlay() {
+        mainHandler.post {
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_PERMISSIONS)
+                Toast.makeText(this, "Kamera izni gerekli, izin verip tekrar dene.", Toast.LENGTH_SHORT).show()
+                return@post
+            }
+            if (isCameraActive) return@post
+            isCameraActive = true
+            flashOn = false
+            currentZoomIdx = 0
+
+            val overlay = FrameLayout(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundColor(Color.BLACK)
+            }
+
+            val surfaceView = SurfaceView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+
+            // Odak çerçevesi
+            val reticle = View(this).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(250), dp(250), Gravity.CENTER)
+                background = GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(2), Color.parseColor("#10b981"))
+                    cornerRadius = dp(20).toFloat()
                 }
             }
+
+            // Üst Bar: Kapat + Flaş
+            val topBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP
+                ).apply { topMargin = dp(28); leftMargin = dp(16); rightMargin = dp(16) }
+            }
+
+            val closeCamBtn = makeCamPill("✕ Kapat") { closeNativeCameraOverlay() }
+            val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
+            val flashBtn = makeCamPill("⚡ Flaş") {
+                try {
+                    val params = camera?.parameters ?: return@makeCamPill
+                    val modes = params.supportedFlashModes ?: return@makeCamPill
+                    flashOn = !flashOn
+                    params.flashMode = if (flashOn && modes.contains(Camera.Parameters.FLASH_MODE_TORCH))
+                        Camera.Parameters.FLASH_MODE_TORCH else Camera.Parameters.FLASH_MODE_OFF
+                    camera?.parameters = params
+                } catch (_: Exception) {}
+            }
+            topBar.addView(closeCamBtn)
+            topBar.addView(spacer)
+            topBar.addView(flashBtn)
+
+            // Alt Bar: Zoom (1x, 2x, 3x, 5x) + Galeri
+            val bottomCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM
+                ).apply { bottomMargin = dp(28) }
+            }
+
+            val zoomRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            listOf(1.0f to "1x", 2.0f to "2x", 3.0f to "3x", 5.0f to "5x").forEach { (factor, label) ->
+                val b = makeCamPill(label) { applyNativeZoom(factor) }
+                (b.layoutParams as? LinearLayout.LayoutParams)?.setMargins(dp(5), 0, dp(5), dp(12))
+                zoomRow.addView(b)
+            }
+
+            val galleryBtn = makeCamPill("🖼 Galeriden Seç") {
+                closeNativeCameraOverlay()
+                mainWebView.evaluateJavascript("window.triggerGalleryFromNative && window.triggerGalleryFromNative();", null)
+            }
+
+            bottomCol.addView(zoomRow)
+            bottomCol.addView(galleryBtn)
+
+            surfaceView.setOnClickListener {
+                try { camera?.autoFocus(null) } catch (_: Exception) {}
+            }
+
+            surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    try {
+                        val cam = Camera.open()
+                        camera = cam
+                        cam.setDisplayOrientation(90)
+                        val params = cam.parameters
+
+                        // En iyi yüksek çözünürlüklü önizleme boyutunu seç (1080p öncelikli)
+                        val bestSize = params.supportedPreviewSizes
+                            ?.filter { it.width <= 1920 && it.height <= 1080 }
+                            ?.maxByOrNull { it.width * it.height }
+                            ?: params.supportedPreviewSizes?.maxByOrNull { it.width * it.height }
+                        if (bestSize != null) {
+                            params.setPreviewSize(bestSize.width, bestSize.height)
+                        }
+
+                        val focusModes = params.supportedFocusModes
+                        if (focusModes != null) {
+                            when {
+                                focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE) ->
+                                    params.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE
+                                focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO) ->
+                                    params.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO
+                                focusModes.contains(Camera.Parameters.FOCUS_MODE_AUTO) ->
+                                    params.focusMode = Camera.Parameters.FOCUS_MODE_AUTO
+                            }
+                        }
+                        cam.parameters = params
+                        cam.setPreviewDisplay(holder)
+                        cam.setPreviewCallback { data, c ->
+                            val now = System.currentTimeMillis()
+                            if (now - lastFrameSentMs < 180L || data == null) return@setPreviewCallback
+                            lastFrameSentMs = now
+                            val sz = try { c.parameters.previewSize } catch (_: Exception) { null } ?: return@setPreviewCallback
+                            ioExecutor.execute {
+                                try {
+                                    val yuv = YuvImage(data, ImageFormat.NV21, sz.width, sz.height, null)
+                                    val out = ByteArrayOutputStream()
+                                    yuv.compressToJpeg(Rect(0, 0, sz.width, sz.height), 82, out)
+                                    val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                    mainHandler.post {
+                                        if (isCameraActive) {
+                                            mainWebView.evaluateJavascript("window.onNativeCameraFrame && window.onNativeCameraFrame('$b64');", null)
+                                        }
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                        }
+                        cam.startPreview()
+                    } catch (e: Exception) {
+                        closeNativeCameraOverlay()
+                        Toast.makeText(this@MainActivity, "Kamera başlatılamadı.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+                override fun surfaceDestroyed(holder: SurfaceHolder) { releaseNativeCamera() }
+            })
+
+            overlay.addView(surfaceView)
+            overlay.addView(reticle)
+            overlay.addView(topBar)
+            overlay.addView(bottomCol)
+
+            cameraOverlay = overlay
+            rootLayout.addView(overlay)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyNativeZoom(factor: Float) {
+        try {
+            val cam = camera ?: return
+            val params = cam.parameters
+            if (!params.isZoomSupported) return
+            val ratios = params.zoomRatios ?: return
+            val target = (factor * 100).toInt()
+            var bestIdx = 0
+            var bestDiff = Int.MAX_VALUE
+            for (i in ratios.indices) {
+                val d = abs(ratios[i] - target)
+                if (d < bestDiff) { bestDiff = d; bestIdx = i }
+            }
+            currentZoomIdx = bestIdx.coerceIn(0, params.maxZoom)
+            params.zoom = currentZoomIdx
+            cam.parameters = params
+        } catch (_: Exception) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun releaseNativeCamera() {
+        try {
+            camera?.setPreviewCallback(null)
+            camera?.stopPreview()
+            camera?.release()
+        } catch (_: Exception) {}
+        camera = null
+    }
+
+    private fun closeNativeCameraOverlay() {
+        mainHandler.post {
+            isCameraActive = false
+            releaseNativeCamera()
+            cameraOverlay?.let { rootLayout.removeView(it) }
+            cameraOverlay = null
+        }
+    }
+
+    private fun makeCamPill(label: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            isAllCaps = false
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC18181d"))
+                setStroke(dp(1), Color.parseColor("#33ffffff"))
+                cornerRadius = dp(20).toFloat()
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    // =========================================================================
+    // AUDIO & VIBRATION HELPERS
+    // =========================================================================
+    private fun doVibrate(pattern: LongArray) {
+        try {
+            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createWaveform(pattern, -1))
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(pattern, -1)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun playNativeAlert(volumePct: Int, vibeEnabled: Boolean) {
+        if (vibeEnabled) {
+            doVibrate(longArrayOf(0, 150, 70, 200))
+        }
+        if (volumePct <= 0) return
+        ioExecutor.execute {
+            try {
+                val vol = volumePct.coerceIn(1, 100)
+                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, vol)
+                tg.startTone(ToneGenerator.TONE_PROP_ACK, 260)
+                Thread.sleep(320)
+                tg.release()
+            } catch (_: Exception) {}
+        }
+    }
+
+    // =========================================================================
+    // JAVASCRIPT BRIDGE (v8 Native POST + Vibe + Camera + AutoLogin)
+    // =========================================================================
+    inner class AndroidBridge {
+
+        @JavascriptInterface
+        fun postToNtfy(channel: String, jsonBody: String, callbackId: String) {
+            ioExecutor.execute {
+                var ok = false
+                var code = 0
+                var detail = ""
+                try {
+                    val conn = (URL("https://ntfy.sh/$channel").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+                    }
+                    conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+                    code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    detail = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                    ok = code in 200..299
+                    conn.disconnect()
+                } catch (e: Exception) {
+                    ok = false
+                    detail = e.message ?: "Native ağ hatası"
+                }
+                val safeDetail = JSONObject.quote(detail.take(300))
+                val safeCb = JSONObject.quote(callbackId)
+                mainHandler.post {
+                    mainWebView.evaluateJavascript(
+                        "window.onNativePostResult && window.onNativePostResult($safeCb, $ok, $code, $safeDetail);",
+                        null
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun vibrateShort() {
+            doVibrate(longArrayOf(0, 120))
+        }
+
+        @JavascriptInterface
+        fun openNativeCamera() {
+            openNativeCameraOverlay()
         }
 
         @JavascriptInterface
         fun closeNativeCamera() {
-            runOnUiThread {
-                nativeCameraOverlay.close()
-            }
+            closeNativeCameraOverlay()
         }
 
         @JavascriptInterface
         fun autoLogin(url: String, userId: String, password: String) {
-            runOnUiThread {
-                triggerAutoLogin(url, userId, password)
-            }
+            openLoginOverlay(url, userId, password)
         }
 
         @JavascriptInterface
         fun getDeviceInfo(): String {
-            val brand = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
-            val model = Build.MODEL
-            return if (model.startsWith(brand, ignoreCase = true)) model else "$brand $model"
+            return "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         }
 
         @JavascriptInterface
         fun setAudioConfig(volumePct: Int, vibeEnabled: Boolean) {
-            val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-            prefs.edit()
-                .putInt("audioVol", volumePct.coerceIn(0, 100))
+            getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE).edit()
+                .putInt("volumePct", volumePct)
                 .putBoolean("vibeEnabled", vibeEnabled)
                 .apply()
         }
 
         @JavascriptInterface
         fun playAlertTone(volumePct: Int, vibeEnabled: Boolean) {
-            NativeAlertPlayer.playChimeAndVibrate(this@MainActivity, volumePct, vibeEnabled)
+            playNativeAlert(volumePct, vibeEnabled)
         }
 
         @JavascriptInterface
@@ -1393,9 +732,7 @@ class MainActivity : AppCompatActivity() {
             mode247: Boolean,
             isApproved: Boolean
         ) {
-            val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-            val oldRoom = prefs.getString("room", "")
-            prefs.edit()
+            getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE).edit()
                 .putString("room", room)
                 .putString("userId", userId)
                 .putString("password", password)
@@ -1405,256 +742,192 @@ class MainActivity : AppCompatActivity() {
                 .putBoolean("isApproved", isApproved)
                 .apply()
 
-            QrScheduler.evaluateServiceState(this@MainActivity)
-
-            if (oldRoom != room && QrScheduler.isWithinActiveWindow(this@MainActivity)) {
-                val restartIntent = Intent(this@MainActivity, QrListenerService::class.java).apply {
-                    action = QrListenerService.ACTION_RECONNECT
-                }
-                ContextCompat.startForegroundService(this@MainActivity, restartIntent)
+            val restartIntent = Intent(this@MainActivity, QrListenerService::class.java).apply {
+                action = QrListenerService.ACTION_RECONNECT
             }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(restartIntent)
+                } else {
+                    startService(restartIntent)
+                }
+            } catch (_: Exception) {}
         }
 
         @JavascriptInterface
         fun openBackgroundSettings() {
-            runOnUiThread {
-                requestBatteryExemption()
-                openAppDetailsSettings()
+            mainHandler.post {
+                try {
+                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    try {
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                        startActivity(intent)
+                    } catch (_: Exception) {}
+                }
             }
+        }
+    }
+
+    private fun requestNeededPermissions() {
+        val perms = mutableListOf(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), REQ_PERMISSIONS)
+        }
+    }
+
+    private fun ensureListenerServiceRunning() {
+        val intent = Intent(this, QrListenerService::class.java)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (_: Exception) {}
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE_CHOOSER) {
+            val res = if (resultCode == Activity.RESULT_OK && data?.data != null) arrayOf(data.data!!) else null
+            filePathCallback?.onReceiveValue(res)
+            filePathCallback = null
         }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
-            nativeCameraOverlay.isOpen() -> nativeCameraOverlay.close()
-            loginContainer.visibility == View.VISIBLE -> closeLoginOverlay()
-            else -> {
-                @Suppress("DEPRECATION")
-                super.onBackPressed()
+            isCameraActive -> closeNativeCameraOverlay()
+            loginOverlay.visibility == View.VISIBLE -> {
+                if (loginWebView.canGoBack()) loginWebView.goBack() else closeLoginOverlay()
             }
+            else -> super.onBackPressed()
         }
     }
 
-    private class DraggableCloseButton(context: Context) : AppCompatTextView(context) {
-        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-        private var downRawX = 0f
-        private var downRawY = 0f
-        private var dX = 0f
-        private var dY = 0f
-        private var isDragging = false
-        var hasCustomPosition = false
-
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            val parentView = parent as? View ?: return super.onTouchEvent(event)
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    dX = x - event.rawX
-                    dY = y - event.rawY
-                    isDragging = false
-                    alpha = 0.85f
-                    return true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dist = hypot((event.rawX - downRawX).toDouble(), (event.rawY - downRawY).toDouble())
-                    if (!isDragging && dist > touchSlop) {
-                        isDragging = true
-                    }
-                    if (isDragging) {
-                        hasCustomPosition = true
-                        val maxX = (parentView.width - width).toFloat().coerceAtLeast(0f)
-                        val maxY = (parentView.height - height).toFloat().coerceAtLeast(0f)
-                        x = (event.rawX + dX).coerceIn(0f, maxX)
-                        y = (event.rawY + dY).coerceIn(0f, maxY)
-                    }
-                    return true
-                }
-                MotionEvent.ACTION_UP -> {
-                    alpha = 1f
-                    if (!isDragging) {
-                        performClick()
-                    }
-                    return true
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    alpha = 1f
-                    return true
-                }
-            }
-            return super.onTouchEvent(event)
-        }
-
-        override fun performClick(): Boolean {
-            return super.performClick()
-        }
+    override fun onPause() {
+        if (isCameraActive) closeNativeCameraOverlay()
+        super.onPause()
     }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }
 
+// =========================================================================
+// ARKA PLAN NÖBET SERVİSİ (Honor & Uyku Modu İyileştirmeli)
+// =========================================================================
 class QrListenerService : Service() {
 
     companion object {
-        const val CHANNEL_GUARD = "qr_guard_channel"
-        const val CHANNEL_ALERT = "qr_alert_channel"
-        const val NOTIF_GUARD_ID = 2001
-        const val NOTIF_ALERT_ID = 2002
-        const val ACTION_RECONNECT = "com.ekip.canliqr.RECONNECT"
+        const val ACTION_RECONNECT = "com.ekip.canliqr.ACTION_RECONNECT"
+        private const val CH_GUARD = "canliqr_guard_v8"
+        private const val CH_ALERT = "canliqr_alert_v8"
     }
 
     @Volatile
     private var running = false
     private var workerThread: Thread? = null
-    private var activeConn: HttpURLConnection? = null
-    private var cpuWakeLock: PowerManager.WakeLock? = null
     private val seenIds = LinkedHashSet<String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannels()
-
-        val notif = buildGuardNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_GUARD_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_GUARD_ID, notif)
-        }
-
-        if (!QrScheduler.isWithinActiveWindow(this)) {
-            QrScheduler.scheduleNextBoundary(this)
-            stopSelf()
-            return
-        }
-
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CanliQR::BackgroundGuard").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-
+        createChannels()
+        startForeground(101, buildGuardNotification())
         startListeningLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!QrScheduler.isWithinActiveWindow(this)) {
-            QrScheduler.scheduleNextBoundary(this)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_GUARD_ID, buildGuardNotification())
-
         if (intent?.action == ACTION_RECONNECT) {
-            try {
-                activeConn?.disconnect()
-            } catch (_: Exception) {}
-        }
-        if (!running) {
+            workerThread?.interrupt()
             startListeningLoop()
         }
         return START_STICKY
     }
 
-    private fun buildGuardNotification(): Notification {
-        val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-        val mode247 = prefs.getBoolean("mode247", false)
-        val scheduleLabel = if (mode247) "7/24 Aktif" else "Hafta İçi 08:00–20:00"
-
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_GUARD)
-            .setSmallIcon(R.drawable.app_icon)
-            .setContentTitle("Canlı QR Nöbette ($scheduleLabel)")
-            .setContentText("QR paylaşıldığında ekran uyanıp otomatik giriş yapılır")
-            .setContentIntent(openIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
+    override fun onDestroy() {
+        running = false
+        workerThread?.interrupt()
+        super.onDestroy()
     }
 
-    private fun createNotificationChannels() {
+    private fun createChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val guardChannel = NotificationChannel(
-                CHANNEL_GUARD,
-                "Arka Plan QR Dinleyici",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Ekran kapalıyken ekip kanalını dinler"
-            }
-            val alertChannel = NotificationChannel(
-                CHANNEL_ALERT,
-                "Acil QR Otomatik Giriş",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "QR geldiğinde ekranı uyandırıp giriş yapar"
+            val nm = getSystemService(NotificationManager::class.java)
+            val guard = NotificationChannel(CH_GUARD, "Canlı QR Nöbeti", NotificationManager.IMPORTANCE_LOW)
+            val alert = NotificationChannel(CH_ALERT, "Canlı QR Bildirimleri", NotificationManager.IMPORTANCE_HIGH).apply {
                 enableVibration(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
-            nm.createNotificationChannel(guardChannel)
-            nm.createNotificationChannel(alertChannel)
+            nm.createNotificationChannel(guard)
+            nm.createNotificationChannel(alert)
         }
+    }
+
+    private fun buildGuardNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, CH_GUARD)
+        else @Suppress("DEPRECATION") Notification.Builder(this)
+        return b.setContentTitle("Canlı QR Nöbette")
+            .setContentText("Ekip yoklama QR kodları canlı dinleniyor")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .build()
     }
 
     private fun startListeningLoop() {
         running = true
         workerThread = Thread {
-            while (running) {
-                if (!QrScheduler.isWithinActiveWindow(this@QrListenerService)) {
-                    QrScheduler.scheduleNextBoundary(this@QrListenerService)
-                    stopSelf()
-                    break
-                }
-
-                var conn: HttpURLConnection? = null
+            while (running && !Thread.currentThread().isInterrupted) {
                 try {
                     val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-                    val room = (prefs.getString("room", "ekip-qr-9x82kLp74vQ_2026") ?: "ekip-qr-9x82kLp74vQ_2026")
-                        .replace(Regex("[^a-zA-Z0-9_-]"), "")
-                        .ifEmpty { "ekip-qr-9x82kLp74vQ_2026" }
-
-                    val url = URL("https://ntfy.sh/$room/json?since=35s")
-                    conn = (url.openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 15_000
-                        readTimeout = 65_000
-                        setRequestProperty("Accept", "application/x-ndjson")
+                    val mode247 = prefs.getBoolean("mode247", false)
+                    if (!mode247 && !isWithinWeekdayWindow()) {
+                        Thread.sleep(60_000L)
+                        continue
                     }
-                    activeConn = conn
 
-                    BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { reader ->
-                        while (running) {
-                            val line = reader.readLine() ?: break
-                            if (line.isBlank()) continue
-                            handleStreamLine(line)
+                    val room = prefs.getString("room", MainActivity.DEFAULT_ROOM) ?: MainActivity.DEFAULT_ROOM
+                    val conn = (URL("https://ntfy.sh/$room/json?since=50s").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 10_000
+                        readTimeout = 65_000
+                    }
+                    BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
+                        var line: String?
+                        while (running && reader.readLine().also { line = it } != null) {
+                            line?.let { if (it.isNotBlank()) handleStreamLine(it) }
                         }
                     }
+                    conn.disconnect()
+                } catch (_: InterruptedException) {
+                    break
                 } catch (_: Exception) {
-                } finally {
-                    try {
-                        conn?.disconnect()
-                    } catch (_: Exception) {}
-                    activeConn = null
-                }
-
-                if (running) {
-                    try {
-                        Thread.sleep(2000)
-                    } catch (_: InterruptedException) {}
+                    try { Thread.sleep(4_000L) } catch (_: InterruptedException) { break }
                 }
             }
-        }.apply {
-            isDaemon = true
-            start()
-        }
+        }.apply { start() }
+    }
+
+    private fun isWithinWeekdayWindow(): Boolean {
+        val cal = Calendar.getInstance()
+        val day = cal.get(Calendar.DAY_OF_WEEK)
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        return day in Calendar.MONDAY..Calendar.FRIDAY && hour in 8..19
     }
 
     private fun handleStreamLine(line: String) {
@@ -1667,24 +940,19 @@ class QrListenerService : Service() {
             seenIds.add(msgId)
             if (seenIds.size > 200) {
                 val it = seenIds.iterator()
-                if (it.hasNext()) {
-                    it.next()
-                    it.remove()
-                }
+                if (it.hasNext()) { it.next(); it.remove() }
             }
 
             val msgTimeSec = wrapper.optLong("time", 0L)
-            if (msgTimeSec > 0L && System.currentTimeMillis() - (msgTimeSec * 1000L) > 50_000L) {
-                return
-            }
+            if (msgTimeSec > 0L && System.currentTimeMillis() - (msgTimeSec * 1000L) > 50_000L) return
 
             val payload = JSONObject(wrapper.optString("message", "{}"))
-            if (payload.optString("type") == "qr_checkin") return
+            val type = payload.optString("type", "")
+            if (type == "qr_checkin" || type == "ping_test") return
 
             val rawUrl = payload.optString("url", "").trim()
             val sender = payload.optString("sender", "Ekip Üyesi")
             val senderDevId = payload.optString("deviceId", "")
-
             if (rawUrl.isEmpty()) return
 
             val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
@@ -1695,89 +963,62 @@ class QrListenerService : Service() {
             val userId = prefs.getString("userId", "") ?: ""
             val password = prefs.getString("password", "") ?: ""
 
-            if (!autoOpen || userId.isEmpty() || password.isEmpty()) return
             if (myDevId.isNotEmpty() && senderDevId == myDevId) return
 
             val targetUrl = normalizeLink(rawUrl) ?: return
-            wakeAndLaunchAutoLogin(targetUrl, sender, userId, password)
+            // v8: Şifre boş olsa bile (Honor vb.) bildirim ve ekran uyandırma mutlaka tetiklenir
+            wakeAndNotify(targetUrl, sender, userId, password, autoOpen)
         } catch (_: Exception) {}
     }
 
     private fun normalizeLink(text: String): String? {
-        val trimmed = text.trim()
-        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
-            return trimmed
-        }
-        if (trimmed.contains(".") && !trimmed.contains(" ")) {
-            return "https://$trimmed"
-        }
+        val t = text.trim()
+        if (t.startsWith("http://", true) || t.startsWith("https://", true)) return t
+        if (t.contains(".") && !t.contains(" ")) return "https://$t"
         return null
     }
 
-    @SuppressLint("FullScreenIntentPolicy")
-    private fun wakeAndLaunchAutoLogin(targetUrl: String, sender: String, userId: String, password: String) {
-        val prefs = getSharedPreferences("CanliQRPrefs", Context.MODE_PRIVATE)
-        val audioVol = prefs.getInt("audioVol", 50)
-        val vibeEnabled = prefs.getBoolean("vibeEnabled", true)
-        NativeAlertPlayer.playChimeAndVibrate(this, audioVol, vibeEnabled)
-
+    private fun wakeAndNotify(targetUrl: String, sender: String, userId: String, password: String, autoOpen: Boolean) {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             @Suppress("DEPRECATION")
-            val screenLock = pm.newWakeLock(
+            val wl = pm.newWakeLock(
                 PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                "CanliQR::WakeScreenLock"
+                "CanliQR:WakeAlert"
             )
-            screenLock.acquire(15_000L)
+            wl.acquire(6_000L)
         } catch (_: Exception) {}
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-            )
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_AUTO_LOGIN_URL, targetUrl)
             putExtra(MainActivity.EXTRA_USER, userId)
             putExtra(MainActivity.EXTRA_PASS, password)
         }
 
-        val fullScreenPendingIntent = PendingIntent.getActivity(
+        val pi = PendingIntent.getActivity(
             this,
-            (System.currentTimeMillis() and 0xFFFF).toInt(),
+            (System.currentTimeMillis() % 10000).toInt(),
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val alertNotif = NotificationCompat.Builder(this, CHANNEL_ALERT)
-            .setSmallIcon(R.drawable.app_icon)
-            .setContentTitle("$sender QR Okuttu — Giriş Yapılıyor")
-            .setContentText(targetUrl)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
+        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, CH_ALERT)
+        else @Suppress("DEPRECATION") Notification.Builder(this)
+
+        val notif = b.setContentTitle("Yoklama QR Geldi ($sender)")
+            .setContentText("Otomatik yoklama açılıyor...")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentIntent(pi)
+            .setFullScreenIntent(pi, true)
             .setAutoCancel(true)
-            .setContentIntent(fullScreenPendingIntent)
-            .setFullScreenIntent(fullScreenPendingIntent, true)
             .build()
 
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ALERT_ID, alertNotif)
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(202, notif)
 
-        try {
-            startActivity(launchIntent)
-        } catch (_: Exception) {}
-    }
-
-    override fun onDestroy() {
-        running = false
-        try {
-            activeConn?.disconnect()
-        } catch (_: Exception) {}
-        try {
-            if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
-        } catch (_: Exception) {}
-        super.onDestroy()
+        if (autoOpen) {
+            try { startActivity(launchIntent) } catch (_: Exception) {}
+        }
     }
 }
