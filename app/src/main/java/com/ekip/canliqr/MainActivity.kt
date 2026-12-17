@@ -52,8 +52,7 @@ class MainActivity : Activity() {
     private lateinit var loginProgressBar: ProgressBar
     private var currentLoginUrl: String = ""
     private var pendingLoginUser: String = ""
-    private var pendingLoginPass: String = ""
-    private var autoFillInjected: Boolean = false
+    private var pendingLoginPass: String = "" 
 
     // Native HD Camera Overlay
     private var cameraOverlay: FrameLayout? = null
@@ -246,8 +245,7 @@ class MainActivity : Activity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     loginProgressBar.visibility = View.GONE
-                    if (!autoFillInjected && pendingLoginUser.isNotEmpty() && pendingLoginPass.isNotEmpty()) {
-                        autoFillInjected = true
+                    if (pendingLoginUser.isNotEmpty() && pendingLoginPass.isNotEmpty()) {
                         injectAutoLoginJs(view, pendingLoginUser, pendingLoginPass)
                     }
                 }
@@ -329,7 +327,6 @@ class MainActivity : Activity() {
             currentLoginUrl = url
             pendingLoginUser = user
             pendingLoginPass = pass
-            autoFillInjected = false
             loginOverlay.visibility = View.VISIBLE
             loginProgressBar.visibility = View.VISIBLE
             loginWebView.loadUrl(url)
@@ -349,31 +346,51 @@ class MainActivity : Activity() {
         val pEsc = JSONObject.quote(pass)
         val js = """
             (function() {
-              try {
-                var u = $uEsc, p = $pEsc;
-                var inputs = Array.from(document.querySelectorAll('input'));
-                var passEl = inputs.find(function(i){ return i.type === 'password' && i.offsetParent !== null; })
-                          || inputs.find(function(i){ return i.type === 'password'; });
-                var userEl = inputs.find(function(i){
-                  return (i.type === 'text' || i.type === 'email' || i.type === 'number') && i.offsetParent !== null && !i.readOnly && !i.disabled;
-                });
-                function setVal(el, val) {
-                  if (!el) return;
-                  var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                  setter.call(el, val);
-                  el.dispatchEvent(new Event('input', { bubbles: true }));
-                  el.dispatchEvent(new Event('change', { bubbles: true }));
-                }
-                if (userEl && passEl) {
-                  setVal(userEl, u);
-                  setVal(passEl, p);
-                  setTimeout(function() {
-                    var btn = document.querySelector('button[type="submit"], input[type="submit"], button.btn-primary, button');
-                    if (btn) btn.click();
-                    else if (passEl.form) passEl.form.submit();
-                  }, 350);
-                }
-              } catch(e) {}
+              if (window.__cqrAutoRunning) return;
+              window.__cqrAutoRunning = true;
+              var u = $uEsc, p = $pEsc;
+              var tries = 0;
+              function setVal(el, val) {
+                if (!el) return;
+                el.focus();
+                var proto = window.HTMLInputElement.prototype;
+                var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (desc && desc.set) desc.set.call(el, val);
+                else el.value = val;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+              }
+              function attempt() {
+                tries++;
+                try {
+                  var inputs = Array.from(document.querySelectorAll('input'));
+                  var passEl = inputs.find(function(i){ return i.type === 'password' && i.offsetParent !== null && !i.disabled; })
+                            || inputs.find(function(i){ return i.type === 'password' && !i.disabled; });
+                  var userEl = inputs.find(function(i){
+                    var t = (i.type || 'text').toLowerCase();
+                    return (t === 'text' || t === 'email' || t === 'number' || t === 'tel') && i.offsetParent !== null && !i.readOnly && !i.disabled;
+                  }) || inputs.find(function(i){
+                    var t = (i.type || 'text').toLowerCase();
+                    return (t === 'text' || t === 'email' || t === 'number') && !i.readOnly && !i.disabled;
+                  });
+                  if (userEl && passEl) {
+                    setVal(userEl, u);
+                    setVal(passEl, p);
+                    setTimeout(function() {
+                      var form = passEl.form || userEl.form;
+                      var btn = (form && form.querySelector('button[type="submit"], input[type="submit"], button.btn-primary, button'))
+                             || document.querySelector('button[type="submit"], input[type="submit"], button.btn-primary, button[name="login"], #loginbtn, .login-btn');
+                      if (btn) btn.click();
+                      else if (form) form.submit();
+                    }, 300);
+                    return;
+                  }
+                } catch(e) {}
+                if (tries < 20) setTimeout(attempt, 300);
+                else window.__cqrAutoRunning = false;
+              }
+              attempt();
             })();
         """.trimIndent()
         view?.evaluateJavascript(js, null)
@@ -758,16 +775,12 @@ class MainActivity : Activity() {
         fun openBackgroundSettings() {
             mainHandler.post {
                 try {
-                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
                     startActivity(intent)
-                } catch (_: Exception) {
-                    try {
-                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.parse("package:$packageName")
-                        }
-                        startActivity(intent)
-                    } catch (_: Exception) {}
-                }
+                } catch (_: Exception) {}
             }
         }
     }
